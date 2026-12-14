@@ -87,7 +87,13 @@
 
 ## 🚀 快速安装
 
-> 本分支是社区维护版，扩展 ID 为 `wanttosnuggle.dsh-vscode-plus`，**未发布到 Marketplace**；可与原版并存，但不要同时启用（会抢同一个 `dsh web` 端口与 profile）。
+> 本分支是社区维护版，扩展 ID 为 `wanttosnuggle.dsh-vscode-plus`，**已发布到 Marketplace**（[Marketplace 页面](https://marketplace.visualstudio.com/items?itemName=wanttosnuggle.dsh-vscode-plus)）；可与原版并存，但不要同时启用（会抢同一个 `dsh web` 端口与 profile）。
+
+- **Marketplace（推荐）**：在 VS Code 扩展面板搜索 **DSH for VS Code Plus**，或在命令行执行：
+
+  ```bash
+  code --install-extension wanttosnuggle.dsh-vscode-plus
+  ```
 
 - **.vsix（本分支）**：从 [GitHub Releases](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/releases/latest) 下载 `dsh-vscode-plus-<版本>.vsix`，然后：
 
