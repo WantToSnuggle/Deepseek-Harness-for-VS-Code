@@ -1,8 +1,8 @@
-# DeepSeek Harness for VS Code
+# DSH for VS Code Plus
 
 > **社区维护分支**：本仓库 fork 自 [Vithrive/Deepseek-Harness-for-VS-Code](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code)，基于上游 **v1.1.3**，额外修复 **dsh 0.3.0-rc.1** 的浏览器信任围栏——VS Code webview 的跨源 iframe 自带 `Sec-Fetch-Site: cross-site`，会被 dsh-host-webserver 判为不可信请求，整个面板只显示 `forbidden`。本分支把认证代理的上游 authority 固定为 dsh 自身地址，并剥离 `Origin` / `Referer` / `Sec-Fetch-*` 后再转发。
 >
-> 扩展 ID 改为 `wanttosnuggle.dsh-harness-community`，可与原版并存；两者同时启用会重复启动/抢同一个 dsh web 端口，**安装后请禁用或卸载原版 `vithrive.deepseek-harness-vscode`**。原版版权归 Vithrive，按 MIT 协议保留 `LICENSE`。
+> 扩展 ID 改为 `wanttosnuggle.dsh-vscode-plus`，可与原版并存；两者同时启用会重复启动/抢同一个 dsh web 端口，**安装后请禁用或卸载原版 `vithrive.deepseek-harness-vscode`**。原版版权归 Vithrive，按 MIT 协议保留 `LICENSE`。
 
 一个零依赖的 VS Code 扩展，把 **DeepSeek Harness (DSH)** 接入 VS Code 的两种形态：
 

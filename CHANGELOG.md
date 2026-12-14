@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.1.5 —— 更名为 DSH for VS Code Plus
+
+- 扩展 ID 由 `wanttosnuggle.dsh-harness-community` 改为 `wanttosnuggle.dsh-vscode-plus`，显示名改为 `DSH for VS Code Plus`。
+- 功能与 1.1.4 完全一致（含 dsh 0.3.x 信任围栏修复）；仅命名调整。
+
 ## 1.1.4 —— 社区分支：适配 dsh 0.3.x 浏览器信任围栏
 
 **忠实窗口（面板）**
