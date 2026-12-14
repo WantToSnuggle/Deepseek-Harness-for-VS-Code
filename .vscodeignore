@@ -1,5 +1,7 @@
 .gitignore
 .vscodeignore
+AGENTS.md
+PUBLISHING.md
 *.vsix
 .vscode/**
 node_modules/**
