@@ -1,0 +1,28 @@
+DSH for VS Code Plus —— 来源与版权说明
+=========================================
+
+上游项目 / Upstream
+  Deepseek-Harness-for-VS-Code
+  https://github.com/Vithrive/Deepseek-Harness-for-VS-Code
+  许可证: MIT（原文见仓库根目录 LICENSE）
+  版权: Copyright (c) 2026 dsh-vscode-pa
+
+本分支 / This fork
+  仓库: https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code
+  维护者: WantToSnuggle
+  基线: 上游 v1.1.3（commit 1ff63be）
+  改动:
+    - dsh 0.3.x 浏览器信任围栏修复（固定上游 authority + 剥离 Origin/Referer/Sec-Fetch-*）
+    - 资源管理器右键「加入对话框引用」（dsh-vscode-path-insert）
+    - 长转录浮层纠偏（dsh-webview-popover-fix）
+    - 扩展更名为 DSH for VS Code Plus（wanttosnuggle.dsh-vscode-plus）
+
+第三方代码 / Third-party
+  dsh-webview-popover-fix
+    来源: https://github.com/ZSCaiGou/Deepseek-Harness-for-VS-Code
+    作者: ZSCaiGou
+    许可证: MIT
+    说明: 浮层纠偏逻辑与测试思路来自该 fork，本仓库保留其版权声明与 MIT 许可。
+
+依据 MIT 协议，上游的版权声明与许可声明（LICENSE）在本仓库中原样保留。
+本文件仅用于补充来源说明，不修改许可证条款。

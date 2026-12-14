@@ -2,6 +2,15 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.0 —— 资源管理器右键加入引用 + 长转录浮层纠偏
+
+**忠实窗口（面板）**
+
+- **新增命令 `dsh.insertPath`**：资源管理器右键文件/文件夹 →「DeepSeek Harness: 加入对话框引用」，支持多选；纯路径引用插入输入框，不带行号，文件夹只插入目录本身。多选会合并成一个「N 个路径」引用，发送时展开为多行路径；单个文件/文件夹各占一个引用。
+  - 新增内置插件 `dsh-vscode-path-insert`，优先走 DSH composer 自带的 `insertFileReferences`，再用 `slash/input-insert-reference` 兜底；与 `dsh-drop-caret` 的拖拽引用样式一致。
+- **新增内置插件 `dsh-webview-popover-fix`**：修复 DSH 0.2.2-rc.x 锚定浮层在长转录里被算到视口外的问题（命令菜单 / 权限 / 模型 / Token 用量 / 问答卡片点了没反应）。只处理完全在视口外、且锚点在视口下半部分的浮层，resize / 滚动时跟随锚点重算。开关 `dshPanel.installPopoverFixPlugin`（默认 `true`）。
+- **参考来源**：两个功能的思路来自 [ZSCaiGou 的 fork](https://github.com/ZSCaiGou/Deepseek-Harness-for-VS-Code)（MIT）。原 fork 的右键命令发送 `paths` 字段，但 `dsh-drop-caret` 0.2.3 的消息处理只读 `filePath`，多选/文件夹会只插入第一个路径；本分支改用独立的 `dsh-vscode-path-insert` 插件实现。
+
 ## 1.1.5 —— 更名为 DSH for VS Code Plus
 
 - 扩展 ID 由 `wanttosnuggle.dsh-harness-community` 改为 `wanttosnuggle.dsh-vscode-plus`，显示名改为 `DSH for VS Code Plus`。

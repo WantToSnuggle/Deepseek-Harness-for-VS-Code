@@ -1999,6 +1999,18 @@ function buildIframeHtml(url, scale, requestedFileLinkMode) {
           vscode.postMessage({ type: 'insert-selection-ack', status: 'error' });
         } catch (e2) { /* ignore */ }
       }
+    } else if (data.type === 'insert-paths') {
+      // 扩展宿主发来的「资源管理器路径引用」：转发给 DSH iframe，由
+      // dsh-vscode-path-insert 插件把纯路径插入对话框。
+      try {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage(data, '*');
+        }
+      } catch (e) {
+        try {
+          vscode.postMessage({ type: 'insert-paths-ack', status: 'error' });
+        } catch (e2) { /* ignore */ }
+      }
     }
   });
 }());
@@ -2041,6 +2053,15 @@ const FILE_LINK_PLUGIN_NAME = 'dsh-vscode-file-links';
 // 浏览器窗口（DeepSeek 账号登录正是这条路径），由插件把链接交给宿主的
 // vscode.env.openExternal，在客户端（如 WSL/Remote 下的 Windows 本机）浏览器打开。
 const OPEN_EXTERNAL_PLUGIN_NAME = 'dsh-vscode-open-external';
+// 内置分发的浮层纠偏插件（源码在 dsh-plugins/ 目录，随扩展文件直接写入 DSH web
+// profile，不经 npm）：DSH 0.2.2-rc.x 的锚定浮层在长转录里会把垂直坐标减掉
+// 「最大可滚动量」而不是当前 scrollTop，浮层被推到视口外几万像素——看不见也点不到
+// （命令菜单 / 权限 / 模型 / Token 用量 / 问答卡片都走这套浮层）。插件把跑出视口的
+// 浮层按锚点纠正回可视区；可经 dshPanel.installPopoverFixPlugin 关闭。
+const POPOVER_FIX_PLUGIN_NAME = 'dsh-webview-popover-fix';
+// 内置分发的路径引用插件（源码在 dsh-plugins/ 目录，随扩展文件直接写入 DSH web
+// profile，不经 npm）：资源管理器右键「加入对话框引用」时，把纯路径插入 DSH 输入框。
+const PATH_INSERT_PLUGIN_NAME = 'dsh-vscode-path-insert';
 // 插件源码所在目录（打包进 .vsix，运行时按单一源头读取，避免模板字面量转义问题）。
 const BUNDLED_PLUGINS_DIR = 'dsh-plugins';
 // DSH 页面（iframe）与 webview 之间的握手 / 转发协议标识。
@@ -2412,6 +2433,80 @@ async function ensureOpenExternalPlugin(profileDir) {
 }
 
 /**
+ * 内置浮层纠偏插件的文件清单（相对路径 → 内容）。
+ * @returns {Record<string, string>}
+ */
+function popoverFixPluginFiles() {
+  const base = path.join(__dirname, BUNDLED_PLUGINS_DIR, POPOVER_FIX_PLUGIN_NAME);
+  const rels = ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/client.js'];
+  const files = {};
+  for (const rel of rels) {
+    files[rel] = fs.readFileSync(path.join(base, rel), 'utf8');
+  }
+  return files;
+}
+
+/** 内置浮层纠偏插件的版本（以插件自己的 package.json 为单一源头）。 */
+function popoverFixPluginVersion() {
+  try {
+    return JSON.parse(popoverFixPluginFiles()['package.json']).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/**
+ * 确保内置插件 dsh-webview-popover-fix 已落盘并声明（不经 npm）。
+ * @returns {Promise<boolean>} 本次是否发生新增/升级/修复（true 时需重启 dsh web 生效）。
+ */
+async function ensurePopoverFixPlugin(profileDir) {
+  return ensureBundledPlugin(
+    profileDir,
+    POPOVER_FIX_PLUGIN_NAME,
+    popoverFixPluginVersion(),
+    popoverFixPluginFiles,
+    'DSH 浮层纠偏插件'
+  );
+}
+
+/**
+ * 内置路径引用插件的文件清单（相对路径 → 内容）。
+ * @returns {Record<string, string>}
+ */
+function pathInsertPluginFiles() {
+  const base = path.join(__dirname, BUNDLED_PLUGINS_DIR, PATH_INSERT_PLUGIN_NAME);
+  const rels = ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/client.js'];
+  const files = {};
+  for (const rel of rels) {
+    files[rel] = fs.readFileSync(path.join(base, rel), 'utf8');
+  }
+  return files;
+}
+
+/** 内置路径引用插件的版本（以插件自己的 package.json 为单一源头）。 */
+function pathInsertPluginVersion() {
+  try {
+    return JSON.parse(pathInsertPluginFiles()['package.json']).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/**
+ * 确保内置插件 dsh-vscode-path-insert 已落盘并声明（不经 npm）。
+ * @returns {Promise<boolean>} 本次是否发生新增/升级/修复（true 时需重启 dsh web 生效）。
+ */
+async function ensurePathInsertPlugin(profileDir) {
+  return ensureBundledPlugin(
+    profileDir,
+    PATH_INSERT_PLUGIN_NAME,
+    pathInsertPluginVersion(),
+    pathInsertPluginFiles,
+    'DSH 路径引用插件'
+  );
+}
+
+/**
  * 工作区文件链接的点击行为配置。
  * @returns {'revealAndOpen'|'revealOnly'|'off'}
  */
@@ -2464,6 +2559,19 @@ async function ensureDshPlugins() {
       if (await ensureOpenExternalPlugin(profileDir)) {
         changed = true;
       }
+    }
+    // 内置浮层纠偏插件（文件随扩展直接写入，不走 npm）：
+    // 长转录里锚定浮层会被算到视口外；插件把跑出视口的浮层纠正回可视区。
+    // 可经 dshPanel.installPopoverFixPlugin 关闭。
+    if (cfg().get('dshPanel.installPopoverFixPlugin', true)) {
+      if (await ensurePopoverFixPlugin(profileDir)) {
+        changed = true;
+      }
+    }
+    // 内置路径引用插件（文件随扩展直接写入，不走 npm）：
+    // 资源管理器右键「加入对话框引用」时，把纯路径插入 DSH 输入框。
+    if (await ensurePathInsertPlugin(profileDir)) {
+      changed = true;
     }
     return changed;
   } catch (e) {
@@ -2721,7 +2829,7 @@ async function preparePanelHtml(isTab) {
   const pluginInstalled = await ensureDshPlugins();
   if (pluginInstalled && (await checkUrl(getUrl()))) {
     // 服务已在运行但插件刚装上/被修复，需重启 dsh web 才加载。
-    vscode.window.showInformationMessage('已自动安装/更新或修复 DSH 配套插件（dsh-drop-caret / dsh-webview-clipboard / dsh-vscode-file-links / dsh-vscode-open-external）。这些插件可能被 dsh plugin 命令清理过（Issue #31），请点击面板顶部的「重启 dsh web」使其生效。');
+    vscode.window.showInformationMessage('已自动安装/更新或修复 DSH 配套插件（dsh-drop-caret / dsh-webview-clipboard / dsh-vscode-file-links / dsh-vscode-open-external / dsh-webview-popover-fix / dsh-vscode-path-insert）。这些插件可能被 dsh plugin 命令清理过（Issue #31），请点击面板顶部的「重启 dsh web」使其生效。');
   }
 
   const ok = await ensureRunningOnce();
@@ -4563,6 +4671,36 @@ function activate(context) {
     }
   });
 
+  // 右键「加入对话框引用」：把资源管理器里选中的文件/文件夹作为纯路径引用追加进 DSH 输入框。
+  const insertPathCmd = vscode.commands.registerCommand('dsh.insertPath', async (uri, uris) => {
+    const target = activeTab || activeView;
+    if (!target) {
+      vscode.window.showWarningMessage('请先打开 DeepSeek Harness 面板或标签页');
+      return;
+    }
+    const picked = Array.isArray(uris) && uris.length > 0 ? uris : (uri ? [uri] : []);
+    const paths = [];
+    for (const item of picked) {
+      const fsPath = item && item.fsPath ? item.fsPath : undefined;
+      if (!fsPath) continue;
+      let kind = 'file';
+      try { if (fs.statSync(fsPath).isDirectory()) kind = 'folder'; } catch { /* 保留 file */ }
+      paths.push({ filePath: fsPath, kind });
+    }
+    if (paths.length === 0) {
+      vscode.window.showWarningMessage('没有可加入对话框的文件或文件夹');
+      return;
+    }
+    // 由 DSH 页面内的 dsh-vscode-path-insert 插件插入纯路径（不带行号）；
+    // 文件夹只插入目录本身，与拖拽行为一致。
+    const ok = await target.webview.postMessage({ type: 'insert-paths', paths });
+    if (ok) {
+      vscode.window.showInformationMessage('已发送 ' + paths.length + ' 个路径到 DSH，等待面板转发…');
+    } else {
+      vscode.window.showErrorMessage('发送失败：DSH 面板 webview 未就绪，请先打开面板并等待加载完成');
+    }
+  });
+
   const diagnoseModelsCmd = vscode.commands.registerCommand('dshPanel.diagnoseModels', () => {
     diagnoseModels().catch((e) => vscode.window.showErrorMessage('诊断失败：' + (e && e.message ? e.message : String(e))));
   });
@@ -4578,7 +4716,7 @@ function activate(context) {
     vscode.window.showInformationMessage('已重置 DSH 会话映射：下次提问将创建新的 DSH 会话。');
   });
 
-  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd);
+  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, insertPathCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd);
 }
 
 function deactivate() {
@@ -4622,6 +4760,10 @@ module.exports.__internals = {
   ensureOpenExternalPlugin,
   OPEN_EXTERNAL_PLUGIN_NAME,
   OPEN_EXTERNAL_PLUGIN_SOURCE,
+  ensurePopoverFixPlugin,
+  POPOVER_FIX_PLUGIN_NAME,
+  ensurePathInsertPlugin,
+  PATH_INSERT_PLUGIN_NAME,
   buildIframeHtml,
   handleWebviewMessage,
   resolveWorkspaceTarget,

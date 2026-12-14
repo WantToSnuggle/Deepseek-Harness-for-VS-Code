@@ -1,0 +1,50 @@
+{
+  "name": "dsh-vscode-path-insert",
+  "version": "0.1.6",
+  "description": "DeepSeek Harness 插件：把 VS Code 资源管理器选中的文件/文件夹作为纯路径引用插入输入框（不带行号）。",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "vscode",
+    "webview",
+    "path"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "WantToSnuggle",
+    "url": "https://github.com/WantToSnuggle"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code.git"
+  },
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*"
+  }
+}
