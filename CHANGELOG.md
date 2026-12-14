@@ -1,6 +1,21 @@
 # 更新日志
 
-本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code/commits/main)。
+本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
+
+## 1.1.4 —— 社区分支：适配 dsh 0.3.x 浏览器信任围栏
+
+**忠实窗口（面板）**
+
+- **修复 dsh 0.3.0-rc.1 下整页 `forbidden`**：dsh 的 `isTrustedApiRequest()` 对 `Sec-Fetch-Site: cross-site` 一律拒绝，而 VS Code webview 里的 DSH 页面是 `vscode-webview://` 下的跨源 iframe，天然带该头，导致文档路由也返回 403 文本。
+  - 认证代理 → dsh 上游这一跳固定使用 dsh 自身 authority（Host 与 Cookie 的绑定保持一致），不再跟随客户端 Host；
+  - 转发前剥离 `Origin`、`Referer`、`Sec-Fetch-Site/Mode/Dest/User`，WebSocket 升级同样处理。
+- **扩展身份**：publisher/name 改为 `wanttosnuggle.dsh-harness-community`，显示名 `DSH Harness (Community)`，图标更换，避免与上游混淆。
+- **兼容性**：设置项仍为 `dshPanel.*`；`globalState` 缓存随扩展 ID 变化需重新认证一次。
+
+**说明**
+
+- 本版基于上游 v1.1.3，并移植 PR #36（Phantom2000X）的围栏适配思路；上游合入后本分支可直接跟进。
+- MIT 协议，保留原 `LICENSE` 与版权声明。
 
 ## 1.1.3 —— 配套插件防清理（Issue #31）+ 文件链接 anchor 兜底（Issue #32）
 
