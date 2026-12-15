@@ -230,7 +230,7 @@
         {
           "command": "dsh.sendSelection",
           "when": "editorHasSelection",
-          "group": "navigation@-1"
+          "group": "1_chat@1.5"
         }
       ],
       "explorer/context": [
@@ -262,6 +262,13 @@
           "group": "navigation"
         }
       ]
-    }
+    },
+    "keybindings": [
+      {
+        "command": "dsh.sendSelection",
+        "key": "alt+i",
+        "when": "editorHasSelection"
+      }
+    ]
   }
 }
