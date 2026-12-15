@@ -206,7 +206,7 @@
       },
       {
         "command": "dsh.sendSelection",
-        "title": "DeepSeek Harness: 发送选中内容到对话框"
+        "title": "DSH：引用"
       },
       {
         "command": "dshPanel.resetChatMapping",
@@ -222,7 +222,7 @@
       },
       {
         "command": "dsh.insertPath",
-        "title": "DeepSeek Harness: 加入对话框引用"
+        "title": "DSH：引用"
       }
     ],
     "menus": {
