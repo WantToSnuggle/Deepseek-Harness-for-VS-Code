@@ -230,7 +230,7 @@
         {
           "command": "dsh.sendSelection",
           "when": "editorHasSelection",
-          "group": "9_cutcopypaste@100"
+          "group": "navigation@-1"
         }
       ],
       "explorer/context": [
