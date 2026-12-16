@@ -28,8 +28,10 @@ let gContext = null;
 let dshModelProviderRegistered = false;
 // dsh 0.1.2-rc 起新增 web 浏览器认证：进程启动令牌（每次重启变化，从 stdout 学习）。
 let dshLaunchToken = null;
+let dshLaunchTokenTarget = null;
 // 受管认证代理（null = 未创建或不可用：目标非回环地址、或远程场景被配置关闭）。
 let authProxy = null;
+let activeProxyConfiguredToken = null;
 // ensureAuthProxy 的并发去重：多个视图/API 同时触发时只创建一次。
 let authProxyPromise = null;
 // 老版本 dsh 不识别 --no-open 时置位（启动快速退出后自动去掉该参数重试）。
@@ -53,8 +55,24 @@ function cfg() {
   return vscode.workspace.getConfiguration();
 }
 
+function getConfiguredUrl() {
+  const config = cfg();
+  const key = 'dshPanel.url';
+  const url = config.get(key, DEFAULT_URL);
+  // 正常使用 VS Code 的合并值。个别远程宿主 inspect 已报告远程用户值，get 却仍返回客户端值。
+  // 只修复这一回退，不覆盖工作区设置，也不把混合的 globalValue 当成远程用户值。
+  if (!vscode.env?.remoteName || typeof config.inspect !== 'function') return url;
+  const values = config.inspect(key);
+  const remote = values?.globalRemoteValue;
+  if (typeof remote !== 'string' || !remote.trim() ||
+      values.workspaceValue !== undefined || values.workspaceFolderValue !== undefined ||
+      values.policyValue !== undefined || (values.globalValue !== undefined && values.globalValue !== remote)) return url;
+  const local = values.globalLocalValue;
+  return url === (local === undefined ? DEFAULT_URL : local) ? remote : url;
+}
+
 function getUrl() {
-  return cfg().get('dshPanel.url', DEFAULT_URL);
+  return splitDshTarget(getConfiguredUrl()).url;
 }
 
 // ── 配置输入净化（安全加固：以下设置项会经由 shell:true 的子进程，必须收敛到安全字符集）──
@@ -672,7 +690,7 @@ const AUTH_PROXY_STATE_KEY = 'dsh.webAuth.tokenCache';
 function isLocalLoopbackTarget() {
   try {
     const u = new URL(getUrl());
-    return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(u.hostname);
+    return isLoopbackHostname(u.hostname);
   } catch {
     return false;
   }
@@ -725,6 +743,46 @@ function normAuthority(hostHeader) {
   }
 }
 
+function isLoopbackHostname(hostname) {
+  return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hostname);
+}
+
+/** 回环认证链接的 token 不属于服务地址，不能进入 iframe 基址、错误提示或缓存键。 */
+function splitDshTarget(raw) {
+  try {
+    const u = new URL(raw);
+    if (!['http:', 'https:'].includes(u.protocol) || !isLoopbackHostname(u.hostname) || !u.searchParams.has('token')) {
+      return { url: raw, token: null };
+    }
+    const values = u.searchParams.getAll('token');
+    const token = values.length === 1 && /^[A-Za-z0-9_.-]+$/.test(values[0]) ? values[0] : null;
+    u.searchParams.delete('token');
+    return { url: !u.search && !u.hash && u.pathname === '/' && !u.username && !u.password ? u.origin : u.toString(), token };
+  } catch {
+    return { url: raw, token: null };
+  }
+}
+
+function dshAuthTargetKey(raw) {
+  try {
+    const u = new URL(splitDshTarget(raw).url);
+    u.hash = '';
+    return u.href;
+  } catch { return raw; }
+}
+
+/** 排障只展示连接端点，不展示 URL 查询、路径中的认证参数或用户名。 */
+function dshConnectionHint(raw) {
+  try {
+    const url = new URL(raw);
+    return ['http:', 'https:'].includes(url.protocol) ? url.origin : '配置的 DSH 地址';
+  } catch { return '配置的 DSH 地址'; }
+}
+
+function tokenForTarget(url) {
+  return dshLaunchTokenTarget === dshAuthTargetKey(url) ? dshLaunchToken : null;
+}
+
 /** 从认证链接或裸令牌字符串中提取 token 参数值。 */
 function extractTokenParam(input) {
   const s = String(input || '').trim();
@@ -748,21 +806,23 @@ function setDshAuthCapable(value) {
   }
 }
 
-function learnDshToken(tokenOrUrl) {
+function learnDshToken(tokenOrUrl, url = getUrl()) {
   const token = extractTokenParam(tokenOrUrl);
   if (!token) return false;
+  const target = dshAuthTargetKey(url);
   dshLaunchToken = token;
+  dshLaunchTokenTarget = target;
   if (dshAuthCapable !== true) {
     setDshAuthCapable(true);
   }
   if (gContext) {
     gContext.globalState.update(AUTH_PROXY_STATE_KEY, {
-      target: getUrl(),
+      target,
       token: token,
       ts: Date.now()
     }).then(() => {}, () => {});
   }
-  if (authProxy) authProxy.onToken(token);
+  if (authProxy && dshAuthTargetKey(authProxy.target()) === target) authProxy.onToken(token);
   return true;
 }
 
@@ -798,6 +858,11 @@ async function ensureAuthProxy() {
       authProxyPromise = null;
       await old.close().catch(() => {});
     } else {
+      const configured = splitDshTarget(getConfiguredUrl());
+      if (configured.token !== activeProxyConfiguredToken) {
+        activeProxyConfiguredToken = configured.token;
+        if (configured.token) authProxy.onToken(configured.token, authProxy.token());
+      }
       return authProxy;
     }
   }
@@ -820,15 +885,24 @@ async function ensureAuthProxy() {
         }
       } catch { /* 忽略缓存读取失败 */ }
     }
-    if (!dshLaunchToken && gContext) {
+    const url = proxy.target();
+    let cachedToken = null;
+    if (gContext) {
       try {
         const cache = gContext.globalState.get(AUTH_PROXY_STATE_KEY);
-        if (cache && cache.target === getUrl() && cache.token) {
-          dshLaunchToken = cache.token;
+        if (cache && dshAuthTargetKey(cache.target) === dshAuthTargetKey(url) && typeof cache.token === 'string') {
+          cachedToken = cache.token;
         }
       } catch { /* 忽略缓存读取失败 */ }
     }
-    if (dshLaunchToken) proxy.onToken(dshLaunchToken);
+    const configured = splitDshTarget(getConfiguredUrl());
+    const explicitToken = dshAuthTargetKey(configured.url) === dshAuthTargetKey(url) ? configured.token : null;
+    activeProxyConfiguredToken = explicitToken;
+    // stdout / 用户刚粘贴的令牌优先。配置地址里若残留旧令牌，不覆盖已知可用的 Cookie。
+    const learned = tokenForTarget(url);
+    if (learned) proxy.onToken(learned);
+    else if (explicitToken) proxy.onToken(explicitToken, cachedToken);
+    else if (cachedToken) proxy.onToken(cachedToken);
     return proxy;
   })();
   const result = await authProxyPromise;
@@ -860,15 +934,15 @@ function createAuthProxy(targetUrl, options) {
     const remoteMode = !!(options && options.remote);
     // 扩展自身访问代理的共享密钥（远程模式下无密钥只能靠客户端 authority 白名单）。
     const proxyKey = crypto.randomBytes(24).toString('base64url');
+    // iframe 首次跨站导航的专用能力：不能仅凭 Host 或跨站请求头放行，
+    // 否则任意网页都可能借代理注入的认证 Cookie 绕过 DSH 的浏览器围栏。
+    const embedKey = crypto.randomBytes(32).toString('base64url');
+    const embedParam = '__dsh_vscode_embed';
     const clientAuthorities = new Set(); // 已转发给客户端的 authority（远程模式白名单）
     const cookies = new Map(); // authority -> 'name=value'
-    const exchanges = new Map(); // authority -> Promise（并发去重）
+    const exchanges = new Map(); // authority -> { token, promise }（同一令牌并发去重）
     let token = null;
     let port = 0;
-    // dsh 0.2.3+：Host 围栏和认证 Cookie 都按 dsh 自身 authority 绑定，
-    // 代理 → 上游这一跳固定使用它，不随客户端 authority 变化。
-    const upstreamAuthority = normAuthority(target.hostname + ':' + targetPort) || ('127.0.0.1:' + targetPort);
-
     /** 扩展自身请求带的密钥头（本地模式同样发送，代理侧本地不校验，无副作用）。 */
     function keyHeaders() {
       return { 'x-dsh-proxy-key': proxyKey };
@@ -885,14 +959,15 @@ function createAuthProxy(targetUrl, options) {
     /** 为指定 authority 换发 Cookie（GET /?token=，Host 指向代理自身 authority）。 */
     function exchangeFor(authority) {
       const key = normAuthority(authority) || String(authority);
-      if (!token) return Promise.resolve(null);
+      const exchangeToken = token;
+      if (!exchangeToken) return Promise.resolve(null);
       const inFlight = exchanges.get(key);
-      if (inFlight) return inFlight;
+      if (inFlight && inFlight.token === exchangeToken) return inFlight.promise;
       const p = new Promise((done) => {
         const req = http.request({
           hostname: target.hostname,
           port: targetPort,
-          path: '/?token=' + encodeURIComponent(token),
+          path: '/?token=' + encodeURIComponent(exchangeToken),
           method: 'GET',
           headers: { host: key, connection: 'close', accept: '*/*' }
         }, (res) => {
@@ -905,21 +980,28 @@ function createAuthProxy(targetUrl, options) {
             const semi = raw.indexOf(';');
             if (eq > 0 && (semi < 0 || semi > eq)) cookieValue = raw.slice(0, semi < 0 ? raw.length : semi).trim();
           }
+          if (token !== exchangeToken) return done(null);
           if (cookieValue) cookies.set(key, cookieValue);
           done(cookieValue);
         });
         req.on('error', () => done(null));
         req.setTimeout(5000, () => req.destroy(new Error('auth exchange timeout')));
         req.end();
-      }).finally(() => exchanges.delete(key));
-      exchanges.set(key, p);
+      }).finally(() => {
+        if (exchanges.get(key)?.promise === p) exchanges.delete(key);
+      });
+      exchanges.set(key, { token: exchangeToken, promise: p });
       return p;
     }
 
-    /** 令牌到位后为上游 authority 静默预换 Cookie。 */
+    /** 令牌到位后为两个本机来源静默预换 Cookie。 */
     async function preAuth() {
-      if (!token) return;
-      await exchangeFor(upstreamAuthority).catch(() => {});
+      if (!token) return false;
+      const [baseCookie] = await Promise.all([
+        exchangeFor(`127.0.0.1:${port}`),
+        exchangeFor(`localhost:${port}`)
+      ]);
+      return !!baseCookie;
     }
 
     /** 无 Cookie 时的鉴权探测：直接访问上游首页的状态码（401 = 需认证）。 */
@@ -967,12 +1049,32 @@ function createAuthProxy(targetUrl, options) {
       });
     }
 
+    /** 只有持有随机能力的 iframe 导航可移除跨站标记；其余请求保留上游围栏。 */
+    function embedNavigation(req) {
+      let url;
+      try { url = new URL(req.url, 'http://proxy.invalid'); } catch { return { allowed: false, hasParam: false, path: req.url }; }
+      const keys = url.searchParams.getAll(embedParam);
+      if (!keys.length) return { allowed: false, hasParam: false, path: req.url };
+      url.searchParams.delete(embedParam); // 能力不能泄漏到上游 DSH 或其访问日志
+      const supplied = Buffer.from(keys[0]);
+      const expected = Buffer.from(embedKey);
+      const authority = normAuthority(req.headers.host);
+      const validAuthority = remoteMode ? clientAuthorities.has(authority)
+        : authority === `127.0.0.1:${port}` || authority === `localhost:${port}`;
+      const panelDocument = validAuthority && url.pathname === '/' && keys.length === 1
+        && supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)
+        && req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'iframe';
+      const allowed = panelDocument && req.headers['sec-fetch-site'] === 'cross-site';
+      return { allowed, panelDocument, hasParam: true, path: url.pathname + url.search };
+    }
+
     /** 清理 hop-by-hop 头，注入 Host/Cookie 后转发。 */
-    function buildForwardHeaders(req, authority, cookieValue) {
+    function buildForwardHeaders(req, authority, cookieValue, embedAllowed) {
       const headers = { ...req.headers };
       delete headers.host;
       delete headers.cookie;
-      for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade', 'origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user']) {
+      if (embedAllowed) delete headers['sec-fetch-site'];
+      for (const h of ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade']) {
         delete headers[h];
       }
       headers.host = authority;
@@ -982,13 +1084,19 @@ function createAuthProxy(targetUrl, options) {
 
     /** 普通 HTTP 转发（含 401 自动重换重试一次）。 */
     async function forward(req, res) {
-      const authority = upstreamAuthority;
+      const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
+      const embed = embedNavigation(req);
       let cookie = cookies.get(authority) || null;
       if (!cookie && token) cookie = await exchangeFor(authority);
       let status = await attempt(cookie);
       if (status === 401 && token) {
         const fresh = await exchangeFor(authority);
         if (fresh && fresh !== cookie) status = await attempt(fresh);
+      }
+      // 上游 401 在第一次转发时被截获以重试；最终仍失败必须结束响应，否则面板一直空白。
+      if (status === 401 && !res.headersSent) {
+        res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+        res.end('DeepSeek Harness：认证已失效或尚未完成（HTTP 401）。请刷新面板并粘贴当前实例的认证链接；无需重启服务。');
       }
       return status;
 
@@ -1001,19 +1109,36 @@ function createAuthProxy(targetUrl, options) {
             upstream = http.request({
               hostname: target.hostname,
               port: targetPort,
-              path: req.url,
+              path: embed.path,
               method: req.method,
-              headers: buildForwardHeaders(req, authority, cookieValue)
+              headers: buildForwardHeaders(req, authority, cookieValue, embed.allowed)
             }, (ures) => {
               if (ures.statusCode === 401) {
+                // 只淘汰刚被拒绝的 Cookie，不覆盖并发请求刚换发的新 Cookie。
+                if (cookieValue && cookies.get(authority) === cookieValue) cookies.delete(authority);
                 ures.resume();
                 finish(401);
+                return;
+              }
+              if (ures.statusCode === 403 && embed.panelDocument) {
+                // 不修改 Host / Origin 信任规则；只向本扩展授权的主页面解释真实上游拒绝。
+                ures.resume();
+                res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+                res.end('DeepSeek Harness：DSH 拒绝了面板请求（HTTP 403）。' + (remoteMode
+                  ? '请核对 Remote 设置中的 DSH 地址、实际监听端口及 VS Code 的私有回环端口转发；不要关闭 DSH 的来源校验。'
+                  : '请核对 DSH 地址和版本，再刷新面板。'));
+                finish(403);
                 return;
               }
               const outHeaders = { ...ures.headers };
               delete outHeaders['set-cookie'];
               delete outHeaders['transfer-encoding'];
               delete outHeaders['connection'];
+              // 文档 URL 含能力值，不允许导航到其他站点时作为 Referer 泄漏。
+              if (embed.hasParam) {
+                outHeaders['referrer-policy'] = 'no-referrer';
+                outHeaders['cache-control'] = 'no-store';
+              }
               res.writeHead(ures.statusCode || 502, outHeaders);
               ures.pipe(res);
               ures.on('end', () => finish(ures.statusCode || 0));
@@ -1045,16 +1170,17 @@ function createAuthProxy(targetUrl, options) {
         } catch { /* noop */ }
         return;
       }
-      const authority = upstreamAuthority;
+      const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
+      // 即使能力被错误用于 WebSocket，也不能将它转发给上游或清理跨站标记。
+      const path = embedNavigation(req).path;
       const cookie = cookies.get(authority) || null;
       const headers = { ...req.headers };
-      for (const h of ['origin', 'referer', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user', 'cookie']) delete headers[h];
       headers.host = authority;
       if (cookie) headers.cookie = cookie;
       const upstream = http.request({
         hostname: target.hostname,
         port: targetPort,
-        path: req.url,
+        path,
         method: req.method,
         headers
       });
@@ -1124,13 +1250,19 @@ function createAuthProxy(targetUrl, options) {
         port: () => port,
         remoteMode: () => remoteMode,
         baseUrl: () => `http://127.0.0.1:${port}`,
+        /** 仅供受信 VS Code 面板嵌入；不要用于普通浏览器链接或日志。 */
+        embedUrl: (url) => {
+          const u = new URL(url);
+          u.searchParams.set(embedParam, embedKey);
+          return u.toString();
+        },
         urlForTab: () => {
           const u = new URL(`http://127.0.0.1:${port}`);
           u.hostname = 'localhost';
           return u.toString();
         },
-        hasCookieForBase: () => cookies.has(upstreamAuthority),
-        hasCookieForTab: () => cookies.has(upstreamAuthority),
+        hasCookieForBase: () => cookies.has(`127.0.0.1:${port}`),
+        hasCookieForTab: () => cookies.has(`localhost:${port}`),
         token: () => token,
         /** 扩展自身访问代理的密钥头（远程模式下无密钥请求会被 403）。 */
         keyHeaders,
@@ -1161,7 +1293,16 @@ function createAuthProxy(targetUrl, options) {
             return targetUrl;
           }
         },
-        onToken: (t) => { token = t; preAuth().catch(() => {}); },
+        onToken: (t, fallback) => {
+          token = t;
+          preAuth().then((authenticated) => {
+            // 配置里可能残留重启前的链接。只在本次换发失败且尚无更新令牌时试缓存。
+            if (!authenticated && token === t && fallback && fallback !== t) {
+              token = fallback;
+              return preAuth();
+            }
+          }).catch(() => {});
+        },
         exchangeFor,
         probeIndexStatus,
         probeSelf,
@@ -1227,17 +1368,24 @@ function probeDirectIndexStatus(timeoutMs = 4000) {
 async function resolvePanelTarget(isTab) {
   const proxy = await ensureAuthProxy();
   let displayUrl = null;
+  let usingProxy = false;
   if (proxy) {
     await proxy.waitAuthed(8000);
     if (proxy.hasCookieForBase()) {
       displayUrl = isTab ? proxy.urlForTab() : proxy.baseUrl();
+      usingProxy = true;
       // 端到端就绪确认：代理链路（注入 Cookie → 上游 → 回包）拿到 200 才交给
       // iframe，避免 dsh 半就绪（端口已监听但插件/连接未加载完）导致首次加载失败。
       const deadline = Date.now() + 6000;
+      let status = 0;
       while (Date.now() < deadline) {
-        if ((await proxy.probeSelf(2500)) === 200) break;
+        status = await proxy.probeSelf(2500);
+        if (status === 200) break;
         await sleep(400);
       }
+      // 同地址的外部实例重启后，缓存 Cookie 可能已经失效。等待启动宽限后若仍为
+      // 401，进入粘贴认证链接流程，而不是把同样无法认证的 iframe 交给面板。
+      if (status === 401) return { unauthorized: true };
     }
   }
   if (!displayUrl) {
@@ -1246,6 +1394,11 @@ async function resolvePanelTarget(isTab) {
     // 401 时返回引导（老版本 dsh 无认证则照旧直连）。
     const status = proxy ? await proxy.probeIndexStatus() : await probeDirectIndexStatus();
     if (status === 401) return { unauthorized: true };
+    // 非受管的部署可能对 Node 探针和浏览器采取不同策略，不以探针 403 代替实际导航。
+    if (proxy && status === 403) return {
+      forwardFailed: true,
+      reason: 'DSH 拒绝了面板连接（HTTP 403）。请检查 DSH 的来源信任规则和转发地址；不要关闭安全检查。'
+    };
   }
   // 真远程（Remote-SSH / Dev Containers）：把「宿主可达」的地址经 asExternalUri
   // 转发成「客户端可达」的地址，webview iframe 才能加载。
@@ -1265,12 +1418,12 @@ async function resolvePanelTarget(isTab) {
     // 同机他人直接扫宿主回环端口会被 403。
     try { proxy.acceptClientAuthority(new URL(clientUrl).host); } catch { /* noop */ }
   }
-  return { displayUrl: clientUrl };
+  return { displayUrl: usingProxy ? proxy.embedUrl(clientUrl) : clientUrl };
 }
 
 /**
  * 认证引导（免打扰策略：仅在确认 401 且无法静默认证时触发，且带 3 分钟冷却）：
- * 提供两个动作——由扩展受管重启 dsh（自动认证，推荐），或粘贴 dsh web 打印的认证链接。
+ * 优先提供不中断服务的粘贴流程；重启仍需显式选择及确认。
  * @param {boolean} isTab
  */
 function maybeGuideAuth(isTab) {
@@ -1278,15 +1431,21 @@ function maybeGuideAuth(isTab) {
   if (now - lastAuthPromptAt < 3 * 60 * 1000) return;
   lastAuthPromptAt = now;
   const hasProxy = !!authProxy; // 无代理 = 真远程/非回环：给浏览器认证出路
+  const restartAction = '重启并接管 dsh web…';
   const actions = hasProxy
-    ? ['重启并自动认证（推荐）', '粘贴认证链接']
+    ? ['粘贴认证链接', restartAction]
     : ['在浏览器中打开（携带令牌）', '粘贴认证链接'];
   const message = hasProxy
     ? '新版 dsh web 启用了浏览器认证，当前实例不是由本窗口启动，无法静默认证。'
     : '新版 dsh web 需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。';
   vscode.window.showWarningMessage(message, ...actions).then(async (choice) => {
     if (!choice) return;
-    if (choice === '重启并自动认证（推荐）') {
+    if (choice === restartAction) {
+      const confirmed = await vscode.window.showWarningMessage(
+        '重启会中断正在使用此 dsh web 的浏览器、VS Code 窗口和任务。要继续吗？',
+        { modal: true }, '重启'
+      );
+      if (confirmed !== '重启') return;
       const ok = await vscode.window.withProgress({
         location: vscode.ProgressLocation.Notification,
         title: '正在重启 dsh web 以完成自动认证…',
@@ -1357,10 +1516,13 @@ async function resolveBrowserUrl() {
   const proxy = await ensureAuthProxy();
   if (proxy && proxy.token()) {
     url = proxy.authenticatedUrl();
-  } else if (dshLaunchToken) {
+  } else {
+    const configured = splitDshTarget(getConfiguredUrl());
+    const token = tokenForTarget(url) || (dshAuthTargetKey(configured.url) === dshAuthTargetKey(url) ? configured.token : null);
+    if (!token) return toClientUrl(url);
     try {
       const u = new URL(url);
-      u.searchParams.set('token', dshLaunchToken);
+      u.searchParams.set('token', token);
       url = u.toString();
     } catch { /* 保持裸地址 */ }
   }
@@ -1402,6 +1564,7 @@ async function startDsh() {
   //   a) 单个存在的可执行文件（带空格目录，含官网桌面版内置 dsh.cmd）→ 整体加引号；
   //   b) 多 token 命令行前缀（如 "node C:\x\dsh.js"）→ 原样透传由 shell 分词（≤0.8.33 行为）。
   const cmdText = shellCommandText(inv.cmd);
+  const startupUrl = getUrl();
   const child = spawn(cmdText, args, {
     cwd: getWorkspaceDir(),
     shell: process.platform === 'win32',
@@ -1409,7 +1572,7 @@ async function startDsh() {
     stdio: ['ignore', 'pipe', 'pipe']
   });
   managedChild = child;
-  attachDshOutputReader(child);
+  attachDshOutputReader(child, startupUrl);
 
   child.on('error', (err) => {
     if (activeView) {
@@ -1454,8 +1617,9 @@ async function dshWebSupportsNoOpen(inv) {
  * - 不带令牌的行说明当前 dsh 无 web 认证（老版本），记 dshAuthCapable=false。
  * stderr 仅记录日志便于排障。
  * @param {import('child_process').ChildProcess} child
+ * @param {string} startupUrl 启动时的目标地址；设置变化后不把旧进程的令牌发给新目标
  */
-function attachDshOutputReader(child) {
+function attachDshOutputReader(child, startupUrl) {
   let buf = '';
   const onData = (chunk) => {
     buf += chunk.toString('utf8');
@@ -1467,7 +1631,7 @@ function attachDshOutputReader(child) {
       if (m) {
         dshBootAnnouncedAt = Date.now();
         if (extractTokenParam(m[1])) {
-          learnDshToken(m[1]);
+          learnDshToken(m[1], startupUrl);
         } else if (dshAuthCapable !== true) {
           setDshAuthCapable(false); // 老版 dsh：URL 无 token 参数
         }
@@ -2834,10 +2998,13 @@ async function preparePanelHtml(isTab) {
 
   const ok = await ensureRunningOnce();
   if (!ok) {
+    const endpoint = dshConnectionHint(getUrl());
     return {
       ok: false,
       kind: 'unreachable',
-      reason: `无法连接 ${getUrl()}，且自动启动未成功（或已关闭自动启动）。`
+      reason: `无法连接 ${endpoint}，且自动启动未成功（或已关闭自动启动）。` + (needsPortForwarding()
+        ? '请在 VS Code 的 Remote 设置中核对 dshPanel.url 与远程 DSH 实际监听地址；若使用自动启动，也请核对 dshPanel.port。'
+        : '')
     };
   }
 
@@ -2857,7 +3024,7 @@ async function preparePanelHtml(isTab) {
       kind: 'unauthorized',
       reason: hasProxy
         ? 'dsh web 新版启用了浏览器认证，当前实例不是由本窗口启动，无法静默认证。' +
-          '点击面板顶部的「重启 dsh web」，由扩展接管并自动完成认证。'
+          '请在通知中粘贴当前实例打印的认证链接，无需重启服务。'
         : 'dsh web 新版需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。' +
           '请查看通知：在浏览器中打开携带令牌的链接完成认证，或粘贴 dsh web 打印的认证链接。'
     };
@@ -2877,17 +3044,22 @@ async function render(view) {
     view.webview.html = buildSuspendedHtml();
     return;
   }
-  view.description = getUrl();
+  view.description = dshConnectionHint(getUrl());
   view.webview.html = buildLoadingHtml();
-  const r = await preparePanelHtml(false);
+  let r;
+  try {
+    r = await preparePanelHtml(false);
+  } catch {
+    r = { ok: false, kind: 'unloadable', reason: '面板加载失败。请核对 DSH 地址及远程端口转发后刷新。' };
+  }
   // await 期间视图可能已被关闭；只有仍是当前活动视图时才继续渲染。
-  if (activeView !== view) return;
+  if (activeView !== view || activeTab) return;
   if (!r.ok) {
     view.description = r.kind === 'not-installed' ? '未安装 dsh' : (r.kind === 'unloadable' ? '无法加载' : '未连接');
     view.webview.html = buildErrorHtml(r.reason);
     return;
   }
-  view.description = getUrl();
+  view.description = dshConnectionHint(getUrl());
   view.webview.html = r.html;
 }
 
@@ -2951,15 +3123,18 @@ async function dshRpc(base, method, payload, timeoutMs) {
   }
   const err = result && result.error;
   const msg = (err && (err.message || err.code)) || ('DSH RPC 失败: ' + method);
-  throw new Error(msg);
+  const error = new Error(msg);
+  error.routeMissing = resp?.__httpStatus === 404;
+  throw error;
 }
 
 /**
  * 拉取 DSH 会话历史（供流式回放轮询）。
  * 新版 dsh（0.1.2-rc.x）端点改名为 session/page，入参变为
  * { address: {kind:'session', sessionId}, throughSeq, maxMessages }，其中
- * throughSeq 不可超过会话当前游标（超出时网关报 "past cursor N" 并回带 N）。
- * 这里先用 0 探测游标，再按游标取尾部一页，并归一化为旧 { events: [...] }
+ * throughSeq 不可超过会话当前游标（超出时网关以 "past cursor N" 或
+ * "session history cut X exceeds N" 回带 N）。
+ * 这里先用超大值探测游标，再按游标取尾部一页，并归一化为旧 { events: [...] }
  * 形态；老版本 dsh 回退 session.history（{sessionId}）。
  * @param {string} base
  * @param {string} sid DSH 会话 id
@@ -2972,7 +3147,7 @@ async function fetchSessionHistory(base, sid) {
     maxMessages
   });
   try {
-    // 1) 游标探测：空会话返回 "past cursor -1"；非空会话 throughSeq=0 总是合法，
+    // 1) 游标探测：空会话的最新游标为 -1；非空会话 throughSeq=0 总是合法，
     //    但为了拿到“最新游标”，这里直接解析探测错误的 cursor 值更省一轮——
     //    因此先用一个必然越界的大值试探，从错误里解析当前游标。
     let cursor = -1;
@@ -2981,7 +3156,9 @@ async function fetchSessionHistory(base, sid) {
       // 理论不可达（MAX_SAFE_INTEGER 必然越界）；可达时说明没有游标校验，直接按 0 取。
       cursor = 0;
     } catch (e) {
-      const m = /past cursor (-?\d+)/.exec(String((e && e.message) || ''));
+      const message = String((e && e.message) || '');
+      // 0.2.2-rc.4+ 使用 "session history cut X exceeds N"；N 才是最新游标。
+      const m = /past cursor (-?\d+)/.exec(message) || /session history cut -?\d+ exceeds (-?\d+)/.exec(message);
       if (!m) throw e;
       cursor = parseInt(m[1], 10);
       if (!Number.isFinite(cursor)) cursor = -1;
@@ -3561,7 +3738,9 @@ function lmMessageText(m) {
   // 助手消息：剥掉我们上一轮发出的「⏳ 已提交给 DeepSeek Harness…」占位前缀，
   // 避免它作为对话上下文回传给 DSH（保留其后真正的回答内容）
   {
-    const marker = DSH_ANSWER_MARKER;
+    // 新回答使用不可见标记；旧会话里可能还留着历史版本的可见 ⏳ 前缀，一并清理。
+    text = text.split(DSH_ANSWER_MARKER).join('');
+    const marker = LEGACY_DSH_ANSWER_MARKER;
     const mi = text.indexOf(marker);
     if (mi >= 0) {
       const nl = text.indexOf('\n\n', mi + marker.length);
@@ -3582,8 +3761,14 @@ function lmMessageText(m) {
   return '助手：' + text;
 }
 
-/** DSH 答案在 VS Code 转录里的产地标记（流式回写时作为首段文本）。 */
-const DSH_ANSWER_MARKER = '⏳ 已提交给 DeepSeek Harness';
+/**
+ * DSH 答案在 VS Code 转录里的产地标记。
+ * 使用不可见 Unicode 序列，避免把「⏳ 已提交给 DeepSeek Harness…」这类提示词留在
+ * 用户看到的回答开头；同时仍能让桥接识别哪些助手消息由 DSH 产出，做增量上下文边界。
+ * 旧版本留下的可见前缀由 LEGACY_DSH_ANSWER_MARKER 兼容清理。
+ */
+const DSH_ANSWER_MARKER = '\u200B\u2063\u200B';
+const LEGACY_DSH_ANSWER_MARKER = '⏳ 已提交给 DeepSeek Harness';
 
 /**
  * 提取单条消息的原始文本（不做任何清洗），用于产地标记检测。
@@ -3611,6 +3796,106 @@ function lmRawText(m) {
   return text;
 }
 
+// DSH 会话 prompt 接受的图片媒体类型（见 dsh-attachment 的 ImageMediaType）。
+const DSH_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const DSH_IMAGE_MAX_BASE64_BYTES = 24 * 1024 * 1024;
+
+function isLmImagePart(p) {
+  if (!p || typeof p !== 'object') return false;
+  const src = (p.value && typeof p.value === 'object') ? p.value : p;
+  return typeof src.mimeType === 'string' && src.data != null;
+}
+
+function lmImageDataToBase64(data) {
+  try {
+    if (typeof data === 'string') return data; // 透传已经是 base64 的实现
+    if (Buffer.isBuffer(data)) return data.toString('base64');
+    if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64');
+    if (data instanceof ArrayBuffer) return Buffer.from(data).toString('base64');
+    if (Array.isArray(data)) return Buffer.from(data).toString('base64');
+  } catch (_) { /* 非法二进制数据按无图片处理 */ }
+  return '';
+}
+
+/**
+ * 从单条 Copilot 模型消息中提取可转发给 DSH 的图片。
+ * VS Code 模型协议的图片是 LanguageModelDataPart（mimeType + Uint8Array data）；
+ * 这里同时兼容普通对象形态，便于测试和不同 VS Code 版本。
+ * @param {any} m
+ * @returns {{mediaType:string, base64:string, name?:string}[]}
+ */
+function lmImagesFromMessage(m) {
+  if (!m || !Array.isArray(m.content)) return [];
+  const out = [];
+  for (const p of m.content) {
+    if (!isLmImagePart(p)) continue;
+    const src = (p.value && typeof p.value === 'object') ? p.value : p;
+    let mediaType = String(src.mimeType || '').toLowerCase();
+    if (mediaType === 'image/jpg') mediaType = 'image/jpeg';
+    if (!DSH_IMAGE_MEDIA_TYPES.has(mediaType)) continue;
+    const base64 = lmImageDataToBase64(src.data);
+    if (!base64 || base64.length > DSH_IMAGE_MAX_BASE64_BYTES) continue;
+    const name = typeof src.name === 'string' && src.name
+      ? src.name
+      : (typeof src.fileName === 'string' && src.fileName ? src.fileName : undefined);
+    out.push(name ? { mediaType, base64, name } : { mediaType, base64 });
+  }
+  return out;
+}
+
+/**
+ * 收集「当前这一轮」用户消息里的图片（从末尾回溯到上一条 assistant 为止）。
+ * 之前轮次的图片已经在 DSH 会话中，无需重复提交；这也给去重签名提供图片内容哈希。
+ * @param {any[]} messages
+ * @returns {{mediaType:string, base64:string, name?:string}[]}
+ */
+function collectCurrentLmImages(messages) {
+  const out = [];
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const m = messages[i];
+    const role = m && m.role;
+    const isAssistant = role === 'assistant' || role === 2 || role === 'Assistant';
+    if (isAssistant) break;
+    const isUser = role === 'user' || role === 1 || role === 'User';
+    if (!isUser) continue;
+    out.unshift(...lmImagesFromMessage(m));
+  }
+  return out;
+}
+
+function lmImagesSignature(images) {
+  if (!images || images.length === 0) return '';
+  const h = crypto.createHash('sha1');
+  for (const img of images) {
+    h.update(img.mediaType || '');
+    h.update(':');
+    h.update(img.base64 || '');
+    h.update('|');
+  }
+  return h.digest('hex').slice(0, 16);
+}
+
+function buildLmPromptContent(text, images) {
+  const content = [{ type: 'text', text: String(text) }];
+  for (const img of images || []) {
+    const part = { type: 'image', mediaType: img.mediaType, data: img.base64 };
+    if (img.name) part.name = img.name;
+    content.push(part);
+  }
+  return content;
+}
+
+function isDshImageRejectedError(e) {
+  const s = String((e && (e.message || e.code)) || e || '');
+  return /session\/attachment-invalid|UNSUPPORTED_IMAGE_TYPE|image (?:type|.*not accepted)|attachment-invalid|mediaType/i.test(s);
+}
+
+function isMissingDshSessionError(e) {
+  if (e && e.routeMissing) return false;
+  const s = String((e && (e.message || e.code)) || e || '');
+  return /session\/not-found|session\s+"[^"]+"\s+not found|session\s+not found|会话不存在|session\/archived|session\s+is archived/i.test(s);
+}
+
 /**
  * 判断一条消息是否为 DSH 自己产出的回答（带 ⏳ 产地标记的 assistant 消息）。
  * @param {any} m
@@ -3620,7 +3905,8 @@ function isDshProducedAnswer(m) {
   const role = m && m.role;
   const isAssistant = role === 'assistant' || role === 2 || role === 'Assistant';
   if (!isAssistant) return false;
-  return lmRawText(m).indexOf(DSH_ANSWER_MARKER) >= 0;
+  const raw = lmRawText(m);
+  return raw.indexOf(DSH_ANSWER_MARKER) >= 0 || raw.indexOf(LEGACY_DSH_ANSWER_MARKER) >= 0;
 }
 
 /**
@@ -3684,6 +3970,54 @@ function serializeLmMessages(messages, opts) {
     }
   }
   return out.join('\n\n');
+}
+
+/**
+ * 给 DSH 的 prompt 文本：普通续聊只发干净的当前提问，不把「用户：」前缀塞进 DSH 会话；
+ * 只有当增量/新会话需要带上历史或其他模型的回答时，才用一次明确的「历史上下文」包起来。
+ * 这样 Copilot（上下文通道）与 DSH（会话展示）两边看到的问答都更干净。
+ * @param {any[]} messages
+ * @param {{markForeignAssistant?: boolean}} [opts]
+ * @returns {string}
+ */
+function buildDshTaskText(messages, opts) {
+  const markForeign = !!(opts && opts.markForeignAssistant);
+  const blocks = [];
+  for (const m of messages || []) {
+    const s = lmMessageText(m);
+    if (!s) continue;
+    if (s.startsWith('用户：')) blocks.push({ role: 'user', text: s.slice(3) });
+    else if (s.startsWith('助手：')) blocks.push({ role: 'assistant', text: s.slice(3) });
+    else blocks.push({ role: 'context', text: s });
+  }
+  if (blocks.length === 0) return '';
+  let current = null;
+  if (blocks[blocks.length - 1].role === 'user') current = blocks.pop();
+  // 常见续聊：只有当前用户问题 → 原样发送，去掉所有桥接标签。
+  if (blocks.length === 0 && current) return current.text;
+  // 只有文件引用/记忆等上下文块、没有历史助手回答：直接拼接，不额外包一层标题。
+  if (!blocks.some((b) => b.role === 'assistant')) {
+    const plain = blocks.map((b) => b.text);
+    if (current) plain.push(current.text);
+    return plain.join('\n\n');
+  }
+  const parts = [];
+  if (blocks.length > 0) {
+    parts.push('【历史对话上下文】');
+    for (const b of blocks) {
+      if (b.role === 'assistant') {
+        parts.push((markForeign ? '【其他模型回答】\n' : '') + b.text);
+      } else if (b.role === 'user') {
+        parts.push('用户：\n' + b.text);
+      } else {
+        parts.push(b.text);
+      }
+    }
+  }
+  if (current) {
+    parts.push(parts.length > 0 ? '【当前提问】\n' + current.text : current.text);
+  }
+  return parts.join('\n\n');
 }
 
 /**
@@ -3787,10 +4121,16 @@ function applyDshEvents(events, state, progress) {
     }
     const piece = dshEventText(e, st.emitted);
     if (piece === null) continue;
+    let text = piece.text;
+    if (piece.kind === 'message') {
+      // 整段消息去外层空白：DSH 多步回答/收尾换行不要以空行或尾随空白进入 Copilot 回答。
+      text = text.trim();
+      if (!text) continue;
+    }
     st.started = true;
     // 同一个回合里多条助手消息之间补空行，避免正文粘连。
     const sep = piece.kind === 'message' && st.emitted ? '\n\n' : '';
-    progress.report(makeTextPart(sep + piece.text));
+    progress.report(makeTextPart(sep + text));
     st.emitted = true;
   }
   return st;
@@ -3857,9 +4197,11 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
   let effort = uiEffort || String(cfg().get('dshPanel.dshReasoningEffort', '') || '');
   if (EFFORT_MAP[effort]) effort = EFFORT_MAP[effort];
   if (effort && !DSH_EFFORTS.includes(effort)) effort = ''; // 无效档位 → 跟随 DSH 默认
-  const displayModel = fixed ? fixed.model : (chatModel || 'DSH 默认模型');
   const selectionKey = provider && chatModel ? (provider + '/' + chatModel + (effort ? '/' + effort : '')) : '';
-  const currentPrompt = lastLmUserText(messages);
+  // 当前轮图片：DSH 模型支持视觉输入（图片会作为 DSH prompt 的 image part 转发）。
+  // 纯图片提问没有可见文本，用占位文本保持会话映射和去重语义。
+  const currentImages = collectCurrentLmImages(messages);
+  const currentPrompt = lastLmUserText(messages) || (currentImages.length ? '[图片]' : '');
   // 提前并行定位当前聊天 sessionId（聊天文件名）：落盘有几秒竞态，
   // 提前开始轮询可把等待藏在 DSH 就绪检查之后，不拖慢首答。
   const sessionIdPromise = currentPrompt ? locateModelChatSessionId(currentPrompt, messages) : Promise.resolve(null);
@@ -3893,6 +4235,9 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     checkDshModelDrift().catch(() => {});
 
     const fullConvText = serializeLmMessages(messages);
+    const fullTaskText = buildDshTaskText(messages, {
+      markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true)
+    });
 
     // 调试捕获：把 VS Code 交给模型的消息结构原样落盘（排查序列化问题用）
     if (cfg().get('dshPanel.debugModelMessages', false)) {
@@ -4016,7 +4361,7 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     // 不属于「同一提问的重复投递」，必须放行发送（否则新拖的文件永远发不出去）。
     // 只取最后一条用户消息——裸提问/带上下文两次投递的 history 序列化可能不同，
     // 全对话拼接会误伤去重（此前 v0.8.30 的教训）。
-    let currentAttachSig = '';
+    let currentAttachSig = currentImages.length ? ('|images:' + lmImagesSignature(currentImages)) : '';
     for (let i = (messages || []).length - 1; i >= 0; i--) {
       const mm = messages[i];
       const r2 = mm && mm.role;
@@ -4036,11 +4381,12 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       && (entry.lastAttachSig || '') === currentAttachSig
       && (entry.pending || entry.completed)
       && entryFresh(entry, 20 * 1000)) {
+      progress.report(makeTextPart(DSH_ANSWER_MARKER));
       await replayDshAnswer(base, entry.dshSessionId, Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000, progress, token);
       return;
     }
     let sid = null;
-    let taskText = fullConvText;
+    let taskText = fullTaskText;
     let isNewSession = false;
     if (entry && entry.dshSessionId && entry.workspacePath === workspacePath) {
       sid = entry.dshSessionId;
@@ -4049,20 +4395,25 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       // 切走期间其他模型的问答（外来段）+ 当前提问是 DSH 唯一缺失的信息，补发并打产地标签。
       const boundary = findDshKnownBoundary(messages, entry.lastUserText);
       if (boundary >= 0) {
-        const delta = serializeLmMessages((messages || []).slice(boundary + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
+        const delta = buildDshTaskText((messages || []).slice(boundary + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
         if (delta.trim()) taskText = delta;
       } else {
         // 兜底：找不到产地标记（历史被编辑等）→ 退化为「上次已发提问之后」的增量
         const idx = findLmUserIndex(messages, entry.lastUserText);
         if (idx >= 0) {
-          const delta = serializeLmMessages((messages || []).slice(idx + 1));
+          const delta = buildDshTaskText((messages || []).slice(idx + 1), { markForeignAssistant: cfg().get('dshPanel.markForeignAssistant', true) });
           if (delta.trim()) taskText = delta;
         }
       }
       // 模型/档位切换：与上次选择不一致时重新 selectModel（同一聊天保持同一 DSH 会话）
       if (selectionKey && entry.selection !== selectionKey) {
-        await selectModelForSession(base, sid, provider, chatModel, effort);
-        entry.selection = selectionKey;
+        try {
+          await selectModelForSession(base, sid, provider, chatModel, effort);
+          entry.selection = selectionKey;
+        } catch (e) {
+          // 会话已不存在时让后面的 session.prompt 走统一恢复流程，不在这里提前失败。
+          if (!isMissingDshSessionError(e)) throw e;
+        }
       }
       // 找不到上次提问（消息被编辑等）则用全量（重复但正确）
     } else {
@@ -4085,7 +4436,7 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     entry.completed = false;
     entry.lastUsedAt = Date.now();
     await gContext.globalState.update(DSH_MODEL_MAP_KEY, map);
-    if (!taskText.trim()) taskText = '用户：' + currentPrompt;
+    if (!taskText.trim()) taskText = currentPrompt || '[图片]';
     // 先取事件游标（必须在提交任务之前，避免把 turn/start 一并吃掉导致流式判定失效）
     const timeoutMs = Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000;
     const deadline = Date.now() + timeoutMs;
@@ -4101,13 +4452,66 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       }
     } catch (_) { /* 读不到游标从 0 开始 */ }
 
-    await dshRpc(base, 'session.prompt', {
-      requestId: 'vscode-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex'),
-      sessionId: sid,
-      mode: 'queue',
-      content: [{ type: 'text', text: taskText }]
-    }, 30000);
-    progress.report(makeTextPart('⏳ 已提交给 DeepSeek Harness（' + displayModel + (effort ? ' · 档位 ' + effort : '') + '）' + (isNewSession ? '（新会话）' : '（续聊）') + '，正在执行…\n\n'));
+    let promptContent = buildLmPromptContent(taskText, currentImages);
+    const submitPrompt = async (content) => {
+      await dshRpc(base, 'session.prompt', {
+        requestId: 'vscode-' + Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex'),
+        sessionId: sid,
+        mode: 'queue',
+        content
+      }, 30000);
+    };
+    try {
+      try {
+        await submitPrompt(promptContent);
+      } catch (imageErr) {
+        if (currentImages.length > 0 && isDshImageRejectedError(imageErr)) {
+          console.warn('[DeepSeek Harness] DSH 拒绝图片输入，回退为纯文本发送：', imageErr && imageErr.message);
+          progress.report(makeTextPart('⚠️ 当前 DSH 未能接收图片输入，已按纯文本发送。\n\n'));
+          promptContent = buildLmPromptContent(taskText + '\n\n[图片未能转发：' + (imageErr && imageErr.message ? imageErr.message : 'unsupported image') + ']', []);
+          await submitPrompt(promptContent);
+        } else {
+          throw imageErr;
+        }
+      }
+    } catch (promptErr) {
+      if (isMissingDshSessionError(promptErr) && !isNewSession) {
+        console.warn('[DeepSeek Harness] DSH 会话已不可用，自动新建并回放上下文：', promptErr && promptErr.message);
+        const createPayload = { cwd: workspacePath };
+        const preset = cfg().get('dshPanel.chatAgentPreset', '');
+        if (preset) createPayload.agentPreset = preset;
+        const created = await dshRpc(base, 'session.create', createPayload, 20000);
+        const newSid = created && created.sessionId;
+        if (!newSid) throw promptErr;
+        sid = newSid;
+        isNewSession = true;
+        lastSeq = 0;
+        started = false;
+        emitted = false;
+        entry.dshSessionId = newSid;
+        entry.selection = '';
+        entry.lastUserText = currentPrompt;
+        entry.lastAttachSig = currentAttachSig;
+        entry.pending = true;
+        entry.completed = false;
+        entry.lastUsedAt = Date.now();
+        if (selectionKey) {
+          try {
+            await selectModelForSession(base, newSid, provider, chatModel, effort);
+            entry.selection = selectionKey;
+          } catch (_) { /* 模型选择失败不阻断会话恢复，按 DSH 默认模型运行 */ }
+        }
+        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        taskText = fullTaskText || taskText;
+        promptContent = buildLmPromptContent(taskText, currentImages);
+        await submitPrompt(promptContent);
+        progress.report(makeTextPart('⚠️ 原 DSH 会话已不可用，已自动创建新会话并回放本次上下文。\n\n'));
+      } else {
+        throw promptErr;
+      }
+    }
+    // 不再把「⏳ 已提交给 DeepSeek Harness…」写进用户回答；用不可见标记保留产地识别。
+    progress.report(makeTextPart(DSH_ANSWER_MARKER));
     console.log('[DeepSeek Harness] dsh 模型请求已提交，session=' + sid);
 
     while (Date.now() < deadline) {
@@ -4181,7 +4585,7 @@ function resolveDshModelSelection(modelId) {
 }
 
 /**
- * 纯函数：把「条目 → DSH 模型」的映射与 DSH 模型目录（`session/modelCatalog` 的 groups）
+ * 纯函数：把「条目 → DSH 模型」的映射与 DSH 模型目录的 groups
  * 比对，返回未在册的映射。抽出来便于单测（不依赖真实 DSH）。
  * @param {Array<{id: string, models: Array<{id: string}>}>} groups
  * @param {Array<{id: string}>} defs
@@ -4200,12 +4604,31 @@ function findMissingDshModels(groups, defs) {
   return missing;
 }
 
+/** 新版 DSH 由 models 提供目录；只在找不到新路由时回退，不掩盖认证/服务错误。 */
+async function fetchDshModelCatalog(base) {
+  const payload = { args: {} };
+  let catalog;
+  try {
+    catalog = await dshRpc(base, 'models/catalog', payload, 15000);
+  } catch (error) {
+    if (!error?.routeMissing) throw error;
+    catalog = await dshRpc(base, 'session/modelCatalog', payload, 15000);
+  }
+  if (!Array.isArray(catalog?.groups) || catalog.groups.some((group) => (
+    !group || typeof group.id !== 'string' || !Array.isArray(group.models) ||
+    group.models.some((model) => !model || typeof model.id !== 'string')
+  ))) {
+    throw new Error('DSH 模型目录格式无效');
+  }
+  return catalog;
+}
+
 /**
  * 校验「VS Code 条目 → DSH 模型 id」的映射在 DSH 里真实存在（每次扩展会话最多一次）。
  *
  * 为什么需要：DSH 的 `session.selectModel` 校验失败时扩展会**静默**回落 DSH 默认模型，
  * 用户只在选择器里看到选项、却不知道实际跑的是别的模型（模型改名后就是这样翻车的）。
- * 这里在 DSH 可达时读一次 `session/modelCatalog`（DSH Web 模型选择器的同一数据源），
+ * 这里在 DSH 可达时读一次模型目录（DSH Web 模型选择器的同一数据源），
  * 发现失配就明确告警，避免再次静默。
  * @returns {Promise<void>}
  */
@@ -4214,9 +4637,9 @@ async function checkDshModelDrift() {
   try {
     if (!(await checkUrl(getUrl()))) return; // DSH 没在跑：本次不置位，下次提问再查
     const base = await apiBase();
-    const catalog = await dshRpc(base, 'session/modelCatalog', { args: {} }, 15000);
+    const catalog = await fetchDshModelCatalog(base);
     dshModelDriftChecked = true; // 拿到确定结论后才置位
-    const groups = (catalog && catalog.groups) || [];
+    const groups = catalog.groups;
     const missing = findMissingDshModels(groups, DSH_MODEL_DEFS);
     if (missing.length === 0) return;
     const registered = groups
@@ -4229,7 +4652,7 @@ async function checkDshModelDrift() {
     console.warn('[DeepSeek Harness] ' + text);
     vscode.window.showWarningMessage(text);
   } catch (e) {
-    // 老版本 dsh 没有 session/modelCatalog、或认证不可用：不再重试（映射本身仍按当前约定工作）。
+    // 更老的 dsh 没有模型目录、或认证不可用：不打断对话（映射仍按现有约定工作）。
     dshModelDriftChecked = true;
   }
 }
@@ -4263,12 +4686,15 @@ async function selectModelForSession(base, sid, provider, chatModel, effort) {
  */
 const DSH_MODEL_DEFS = [
   { id: 'dsh', name: 'DSH (DeepSeek Harness)', detail: '默认：跟随 DSH 设置模型 · 档位可配',
+    imageInput: true,
     cost: { inputCost: '$0.3', outputCost: '$1.2', cacheCost: '$0.006' } },
   { id: 'dsh-deepseek-flash', name: 'DeepSeek-V4.1-Flash (DSH)',
-    detail: 'DSH 模型 id：deepseek-flash · 原生多模态（桥接目前只转发文本）· 档位 off/low/high/max',
+    detail: 'DSH 模型 id：deepseek-flash · 原生多模态（桥接转发当前轮图片）· 档位 off/low/high/max',
+    imageInput: true,
     cost: { inputCost: '$0.3', outputCost: '$1.2', cacheCost: '$0.006' } },
   { id: 'dsh-deepseek-v4-pro', name: 'DeepSeek-V4-Pro (DSH)',
     detail: 'DSH 模型 id：deepseek-v4-pro（V4-Pro-0813）· 档位 off/low/high/max',
+    imageInput: false,
     cost: { inputCost: '$1.32', outputCost: '$3.96', cacheCost: '$0.044' } }
 ];
 
@@ -4324,7 +4750,9 @@ function registerDshModelProvider(context) {
           isUserSelectable: true,
           // toolCalling 声明为 true：Agent 模式的模型选择器只列出支持工具的模型。
           // DSH 用自己的工具执行，VS Code 传入的工具（options.tools）一律忽略、不返回工具调用，无冲突。
-          capabilities: { toolCalling: true, imageInput: false },
+          // 当前轮图片会作为 image part 转发给 DSH；每个模型按自己的输入模态声明。
+          // 若某个旧版 DSH 不接受图片，请求会自动回退为纯文本并在回答中说明，不阻断对话。
+          capabilities: { toolCalling: true, imageInput: m.imageInput !== false },
           // 成本信息（对齐 vizards toModelCostInfo 字段，用合法货币串以免核心解析异常）
           priceCategory: 'low',
           ...m.cost,
@@ -4617,7 +5045,12 @@ function activate(context) {
         view.webview.html = buildErrorHtml('dsh web 需要浏览器认证，且当前实例无法静默认证。请查看通知提示完成接管或粘贴认证链接。');
         return;
       }
-      view.description = getUrl();
+      if (target.forwardFailed) {
+        view.description = '无法加载';
+        view.webview.html = buildErrorHtml(target.reason);
+        return;
+      }
+      view.description = dshConnectionHint(getUrl());
       try {
         view.webview.html = buildIframeHtml(target.displayUrl, getFontScale(), fileLinkAction());
       } catch (e) {
@@ -4771,6 +5204,7 @@ module.exports.__internals = {
   isInsideFolder,
   jsonForScript,
   DSH_MODEL_DEFS,
+  fetchDshModelCatalog,
   resolveDshModelSelection,
   findMissingDshModels,
   checkDshModelDrift,
@@ -4781,6 +5215,16 @@ module.exports.__internals = {
   dshEventText,
   applyDshEvents,
   replayDshAnswer,
+  lmImagesFromMessage,
+  collectCurrentLmImages,
+  lmImagesSignature,
+  buildLmPromptContent,
+  isMissingDshSessionError,
+  isDshImageRejectedError,
+  buildDshTaskText,
+  lmMessageText,
+  isDshProducedAnswer,
+  DSH_ANSWER_MARKER,
   sanitizeCommand,
   getHost,
   getPort,
@@ -4803,5 +5247,6 @@ module.exports.__internals = {
   authProxyWanted,
   resolvePanelTarget,
   resolveBrowserUrl,
-  probeDirectIndexStatus
+  probeDirectIndexStatus,
+  getUrl
 };

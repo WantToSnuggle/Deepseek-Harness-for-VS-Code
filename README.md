@@ -1,6 +1,6 @@
 # DSH for VS Code Plus
 
-> **社区维护分支**：本仓库 fork 自 [Vithrive/Deepseek-Harness-for-VS-Code](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code)，基于上游 **v1.1.3**，额外修复 **dsh 0.3.0-rc.1** 的浏览器信任围栏——VS Code webview 的跨源 iframe 自带 `Sec-Fetch-Site: cross-site`，会被 dsh-host-webserver 判为不可信请求，整个面板只显示 `forbidden`。本分支把认证代理的上游 authority 固定为 dsh 自身地址，并剥离 `Origin` / `Referer` / `Sec-Fetch-*` 后再转发。
+> **社区维护分支**：本仓库 fork 自 [Vithrive/Deepseek-Harness-for-VS-Code](https://github.com/Vithrive/Deepseek-Harness-for-VS-Code)，当前基于上游 **v1.1.8**（已合并 1.1.4–1.1.8 的 Copilot 桥接视觉输入/失效会话恢复、模型目录兼容、远程设置与面板认证恢复、DSH 0.3 面板跨站导航修复），并保留本分支的右键路径引用、长转录浮层纠偏等增强。
 >
 > 扩展 ID 改为 `wanttosnuggle.dsh-vscode-plus`，可与原版并存；两者同时启用会重复启动/抢同一个 dsh web 端口，**安装后请禁用或卸载原版 `vithrive.deepseek-harness-vscode`**。原版版权归 Vithrive，按 MIT 协议保留 `LICENSE`。
 
@@ -16,6 +16,14 @@
 > **版本适配**：本扩展 **v0.8.34 起**适配 **dsh v0.1.2-rc.1 及以上版本**——自动完成该版本起新增的 Web 浏览器认证（扩展受管认证代理，面板与 Copilot 桥接全程免登录、免打扰，详见下文「dsh web 浏览器认证」）；同时**向下兼容**未启用认证的旧版 dsh（启动参数探测、RPC 端点新旧格式自动回退）。**1.0.0 起**同步适配 **dsh 0.2.x** 的回答事件通道（`assistant/message`，旧的 `assistant/chunk` 仍兼容），并跟随 DeepSeek 现役模型（`deepseek-flash` = V4.1-Flash、`deepseek-v4-pro`）。
 
 ## 🆕 最近版本新增功能
+
+### v1.2.3 —— 合并上游 1.1.4–1.1.8
+
+- **Copilot 桥接**：声明并转发当前轮图片输入（PNG/JPEG/WebP/GIF，旧版 DSH 拒绝时回退纯文本）；DSH 会话失效时自动新建会话并回放上下文；续聊不附加「用户：」前缀、回答改用不可见产地标记，清理展示噪声。
+- **模型目录与认证恢复**：优先使用新版 DSH 的 `models/catalog` 接口（旧接口回退）；外部重启 DSH 后刷新面板会识别失效 Cookie 并引导重新粘贴认证链接，401/403 不再静默卡住。
+- **远程设置**：`dshPanel.url` 支持 VS Code 远程机器设置；区分服务地址与回环认证链接里的 `token`。
+- **面板兼容**：采用上游 v1.1.5 的 iframe 随机能力方案解决 DSH 0.3.0-rc.1 `forbidden`（替代本分支此前的固定 authority / 剥离跨站头方案，保留 DSH 上游来源校验）。
+- **同时保留本分支既有功能**：资源管理器右键加入引用、长转录浮层纠偏等内置插件不变。
 
 ### v1.2.0 —— 资源管理器右键加入引用 + 长转录浮层纠偏
 
@@ -149,7 +157,7 @@
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `dshPanel.url` | `http://127.0.0.1:3080` | 面板连接的 DSH 地址 |
+| `dshPanel.url` | `http://127.0.0.1:3080` | 面板连接的 DSH 地址。Remote-SSH 下在「远程」设置中填写服务器端地址；它与自动启动的 `dshPanel.port` 独立 |
 | `dshPanel.host` / `dshPanel.port` | `127.0.0.1` / `3080` | 自动启动时绑定的主机与端口 |
 | `dshPanel.autoStart` | `true` | 未运行时是否自动启动 dsh |
 | `dshPanel.autoRegisterWorkspace` | `true` | 是否把当前工作区自动注册为 DSH 工作区 |
@@ -195,7 +203,7 @@ dsh `0.1.2-rc` 起为 Web GUI 启用了浏览器认证：每次 `dsh web` 启动
 - 由扩展启动 dsh 时，自动捕获其 stdout 打印的认证链接，并在本机 `127.0.0.1` 随机端口启动一个**受管认证代理**：由代理完成令牌 → Cookie 换发，之后给每个转发请求（页面、API、WebSocket）注入凭据，面板与 Copilot 桥接全部改走代理；
 - 令牌会缓存到 VS Code 全局状态：其他窗口 / 重载 VS Code 后，只要 dsh 实例没变，依然静默认证；
 - 启动 dsh 时默认附加 `--no-open`，不再弹出系统浏览器（需要旧行为时打开 `dshPanel.openSystemBrowser`）；
-- 如果 dsh 是**在本扩展之外启动**的（拿不到它的令牌），首次打开面板会提示一次，二选一：「重启并自动认证（推荐）」由扩展接管 dsh，此后恢复完全静默；或把终端里 `dsh web:` 打印的认证链接整行粘贴进来；
+- 如果 dsh 是**在本扩展之外启动**的，优先选择「粘贴认证链接」，粘贴当前实例终端打印的 `dsh web:` 认证链接，不中断现有浏览器或任务。只有明确选择并确认重启才会接管实例。`dshPanel.url` 建议只写不含令牌的服务地址，不要把认证链接共享或提交到工作区设置；回环地址如果误填了认证链接，扩展会分开处理地址和令牌；
 - 「在浏览器中打开」按钮会自动携带当前令牌，系统浏览器可正常换取自己的 Cookie；Remote-SSH / Dev Containers 下该地址同样经端口转发后再打开（否则打开的是**客户端本机**的 127.0.0.1，而不是服务器上的 DSH）；
 - 真远程（Remote-SSH / Dev Containers）场景同样启用代理（v1.0.2 起）：代理只监听服务器回环，再经 `vscode.env.asExternalUri` 把端口转发到客户端供面板加载；扩展自身的 `/api` 调用留在服务器侧直连代理。共享服务器上的安全说明见下文「远程服务器场景」；
 
@@ -216,12 +224,14 @@ dsh `0.1.2-rc` 起为 Web GUI 启用了浏览器认证：每次 `dsh web` 启动
 2. **受管认证代理照常工作（v1.0.2 起，Issue #24）**：扩展宿主与 dsh 同机，代理在服务器回环随机端口监听；面板地址再经 `vscode.env.asExternalUri` 转发到客户端（首次转发确认允许即可），面板与 Copilot 桥接都不再停在 401；
 3. dsh 以远程工作区为 cwd 启动并自动注册。
 
+`dshPanel.url` 在「设置 → 远程」中填写**远程服务器上** DSH 的实际监听地址；如远端监听 `127.0.0.1:3999`，就填 `http://127.0.0.1:3999`。若由扩展自动启动且希望改用 `3999`，还应配置 `dshPanel.port`。VS Code 工作区设置可以覆盖远程用户设置。面板实际显示的客户端回环转发端口与远端端口不同是正常的。
+
 **安全说明（重要）**：代理本身不做身份认证——本地场景一直如此。真远程下它意味着服务器回环上多了一个可被同机其他用户枚举到的端口，因此 v1.0.2 加了两道限制：
 
 - 远程模式下代理只放行 **Host 等于扩展已转发给客户端的 authority** 的匿名请求，其余（无密钥 + 其它 Host）一律 403；扩展自身的请求带一次性随机密钥头；
 - 提供 `dshPanel.remoteAuthProxy`（默认 `true`）开关；多用户共享服务器建议设为 `false`，此时面板回到「提示完成浏览器认证」的旧引导。
 
-仍未覆盖：Codespaces / Remote Tunnels 这类把端口转发到公网 HTTPS 域名的场景——dsh 的 `/api` 信任围栏只接受回环（或显式 `--trusted-host`）authority，面板可能逐 401；这类场景请使用 `ssh -L` 隧道或保持 `remoteAuthProxy=false`。
+默认受管链路适用于 VS Code 提供的**私有回环转发**。若实际转发为非回环 HTTPS 域名，DSH 默认可能返回 403；扩展不会自动将该域名加入信任范围，也不会重写不匹配的 `Origin`。请使用私有回环转发（或 `ssh -L` 后在本机窗口连接），不要为排障公开端口或关闭 DSH 的安全检查。
 
 如果 DSH 跑在另一台机器、且不是通过 VS Code Remote 连接的，可手动建隧道：`ssh -L 3080:127.0.0.1:3080 user@server`，并把 `dshPanel.autoStart` 设为 `false`。
 
@@ -247,7 +257,7 @@ DeepSeek 于 2026-09-10 发布 **DeepSeek-V4.1-Flash**（原生多模态），�
 | VS Code 模型条目 | DSH 侧模型 id | 说明 |
 | --- | --- | --- |
 | `DSH (DeepSeek Harness)` | 跟随 DSH 设置 | 当前 DSH 默认即 `deepseek-flash`（V4.1-Flash） |
-| `DeepSeek-V4.1-Flash (DSH)` | `deepseek-flash` | 1M 上下文、原生多模态（桥接目前只转发文本） |
+| `DeepSeek-V4.1-Flash (DSH)` | `deepseek-flash` | 1M 上下文、原生多模态（桥接转发当前轮图片） |
 | `DeepSeek-V4-Pro (DSH)` | `deepseek-v4-pro` | DeepSeek-V4-Pro-0813 |
 
 > DSH 的 `session.selectModel` 会校验模型是否登记在 `llm-deepseek` 配置里，未登记的 id 会报 `session/model-unavailable` 并被扩展**静默**回落成 DSH 默认模型——所以映射用的是「DSH 侧真实模型 id」而非 DeepSeek API 的兼容旧名。v0.8.48 起每次会话首次提问还会做一次漂移自检（读 DSH 的 `session/modelCatalog`），映射失配时直接弹告警而不是继续静默。
@@ -319,6 +329,9 @@ DSH：用自己的一套 harness（记忆 / 技能 / AGENTS.md / 工具 / agent 
   - 兼容 Windows / macOS / Linux，以及 vscode-server（Remote-SSH / WSL / Dev Containers）等不同用户数据目录，并优先匹配当前工作区；
   - 兜底：请求落盘竞态等极少数情况退回首问哈希，并配合转录校验防串线。
 - **增量同步（省 token）**：DSH 会话自己会回放已答内容，因此扩展只发送「最后一条 DSH 答案之后的新增内容」——连续对话时只发新提问；切走再切回时，外来问答以 `【Copilot 其他模型回答】` 标签补发。
+- **干净的回写**：普通续聊发给 DSH 的 prompt 不再带 `用户：` 前缀；需要带历史上下文时才用 `【历史对话上下文】/【当前提问】` 包装。Copilot 回答也不再显示 `⏳ 已提交给 DeepSeek Harness…` 占位前缀，改用不可见产地标记。
+- **图片与视觉输入**：当前用户消息里的图片（PNG/JPEG/WebP/GIF）会作为 DSH prompt 的 image part 转发，历史轮图片由 DSH 会话自行保存；旧版 DSH 不接受图片时自动回退纯文本并在回答里提示。仅发图片的提问会以 `[图片]` 占位保持会话映射。
+- **失效会话恢复**：如果映射的 DSH 会话已被删除或不可用，桥接会新建一个 DSH 会话并把当前上下文回放到新会话，同时更新映射，不会让当前对话永久卡死。
 - **双投递去重**：VS Code 会把同一次提问投递两次（裸提问 + 带上下文），扩展识别为同一问题后只执行一次，另一路直接回放同一份答案。
 - **并发支持**：多个聊天同时使用 DSH 模型时，各聊天独立定位、独立会话、并行返回；扩展对启动探测、文件解析做了记忆化与缓存，避免并发互相拖慢。
 
