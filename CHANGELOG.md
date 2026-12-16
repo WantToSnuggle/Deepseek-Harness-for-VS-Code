@@ -2,6 +2,13 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.1 —— 右键「引用」文案调整 + 右键位置调整 + Alt+i 快捷键
+
+- **右键菜单文案**：`dsh.sendSelection`（编辑器右键）与 `dsh.insertPath`（资源管理器右键）的标题统一改为「DSH：引用到对话」。标题写在 `contributes.commands` 上，命令面板里这两条命令的显示名同步变化，其余命令与菜单不变。
+- **编辑器右键位置**：`editor/context` 分组由 `9_cutcopypaste@100` 改为 `1_chat@2`，紧跟在 VS Code 自带「将所选内容添加到聊天」之后（该菜单项在核心里注册为 `1_chat` order 1；同组 order 2 只有无选区时才出现的「将文件添加到聊天」，与本项互斥）。
+- **资源管理器右键位置**：`explorer/context` 分组由 `9_cutcopypaste@101` 改为 `3_compare@31`，落在「选择以进行比较」（核心里 `explorer/context` 的 `3_compare` order 30）正下方。
+- **新增快捷键**：`dsh.insertPath` 绑定 `alt+i`（未加 `when`，全局生效）；本扩展、VS Code 内置命令与已装扩展均未占用 `alt+i`。注：快捷键触发时命令拿不到资源管理器选中参数，没有可插入的路径时会提示「没有可加入对话框的文件或文件夹」，回退逻辑待补。
+
 ## 1.2.0 —— 资源管理器右键加入引用 + 长转录浮层纠偏
 
 **忠实窗口（面板）**
