@@ -2,6 +2,10 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.2 —— 更换扩展图标
+
+- **扩展图标**：`media/icon.png` 更换为蓝发鲸尾女仆角色（正面站姿），透明底正方形，尺寸由 128×128 提升到 256×256。
+
 ## 1.2.1 —— 右键「引用」文案调整 + 右键位置调整 + Alt+i 快捷键
 
 - **右键菜单文案**：`dsh.sendSelection`（编辑器右键）与 `dsh.insertPath`（资源管理器右键）的标题统一改为「DSH：引用到对话」。标题写在 `contributes.commands` 上，命令面板里这两条命令的显示名同步变化，其余命令与菜单不变。
