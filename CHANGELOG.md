@@ -2,6 +2,10 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.5 —— 自动选区引用只保留最新一条
+
+- **修复多次选区堆积引用**：自动选区引用（`insert-selection-auto`）交给内置插件 `dsh-vscode-path-insert` 处理；输入框里已有上一次自动插入的引用时，用新选区原地替换旧引用 chip（保留手动插入的路径/代码引用），不再每次选择都追加一条。`dsh-vscode-path-insert` 升级到 0.1.7。
+
 ## 1.2.4 —— 选中代码自动引用 + 支持 VSCodium
 
 - **选中代码自动插入引用（issue #41）**：在 VS Code 编辑器中选中工作区文件的一段代码后，自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框，无需右键；连续拖选 300ms 防抖只插入最终选区，选区清空后重置去重键；新增 `dshPanel.autoInsertSelection`（默认 `true`）可关闭，仅保留右键「DSH：引用到对话」。自动插入静默生效，不弹通知。

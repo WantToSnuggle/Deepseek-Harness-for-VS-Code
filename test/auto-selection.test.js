@@ -114,6 +114,89 @@ console.log('[4] 面板 HTML 转发脚本带 auto 标记');
 {
   const html = I.buildIframeHtml('http://127.0.0.1:3080', 1, 'revealAndOpen');
   ok(html.includes("insert-selection-ack") && html.includes('auto: !!data.auto'), 'insert-selection ack 回传 auto 标记');
+  ok(html.includes('insert-selection-auto'), '自动选区转发为 insert-selection-auto，交由内置插件替换旧 chip');
+}
+
+console.log('[5] dsh-vscode-path-insert 自动选区只保留最新一条');
+{
+  const vm = require('vm');
+  const code = fs.readFileSync(path.join(__dirname, '..', 'dsh-plugins', 'dsh-vscode-path-insert', 'lib', 'client.js'), 'utf8');
+  let factory = null;
+  const messageListeners = [];
+  const win = {
+    __ModuleLoader__: { load: ({ factory: f }) => { factory = f; } },
+    addEventListener: (type, fn) => { if (type === 'message') messageListeners.push(fn); },
+    removeEventListener: () => {}
+  };
+  vm.runInNewContext(code, { window: win, console: { info() {}, error() {}, warn() {} } });
+  const plugin = factory((name) => (name === 'react' ? {} : null));
+  ok(typeof plugin.apply === 'function', '插件加载成功');
+
+  const registeredSources = [];
+  let slotDef = null;
+  let state = { phase: 'plain', draft: '', draftRev: 1, occurrences: [] };
+  const emitted = [];
+  const actx = {
+    get: (name) => (name === 'conversation' ? conversation : undefined),
+    emit: (type, payload) => { if (type === 'slash/input-insert-reference') emitted.push(payload); }
+  };
+  const input = {
+    state: { getSnapshot: () => state },
+    insertFileReferences: () => false
+  };
+  const conversation = { input: { for: () => input } };
+  const ctx = {
+    inputTriggers: { registerSource(src) { registeredSources.push(src.name); return () => {}; } },
+    slots: {
+      inject: (_name, cb) => { cb(); },
+      register: (def) => { slotDef = def; return {}; }
+    },
+    sessions: { scope: () => actx },
+    effect: (fn) => { fn(); }
+  };
+  plugin.apply(ctx);
+  ok(registeredSources.includes('dsh-vscode-path-insert-auto'), '注册自动选区专用引用源');
+  slotDef.inject('sess-1');
+  const onMessage = messageListeners[messageListeners.length - 1];
+
+  state = { phase: 'plain', draft: '', draftRev: 5, occurrences: [] };
+  onMessage({ data: { type: 'insert-selection-auto', filePath: 'E:\\proj\\a.c', startLine: 10, endLine: 12, auto: true } });
+  ok(emitted.length === 1, '首次自动选区发出插入事件');
+  ok(emitted[0].span.start === 0 && emitted[0].span.end === 0 && emitted[0].span.draftRev === 5, '空输入框：span 为末尾 0..0');
+  ok(emitted[0].reference.source === 'dsh-vscode-path-insert-auto' && emitted[0].reference.label === 'a.c:10-12', '使用自动选区专用引用源和标签');
+
+  // 已有手动 chip + 自动 chip：应替换自动 chip 的 detect 跨度，保留手动 chip。
+  state = {
+    phase: 'plain',
+    draft: 'x.c:1 a.c:10-12 ',
+    draftRev: 9,
+    occurrences: [
+      { source: 'dsh-vscode-path-insert', ref: 'E:\\proj\\x.c:1', offset: 0, length: 5, label: 'x.c:1' },
+      { source: 'dsh-vscode-path-insert-auto', ref: 'E:\\proj\\a.c:10-12', offset: 6, length: 9, label: 'a.c:10-12' }
+    ]
+  };
+  emitted.length = 0;
+  onMessage({ data: { type: 'insert-selection-auto', filePath: 'E:\\proj\\b.c', startLine: 3, endLine: 4, auto: true } });
+  ok(emitted.length === 1, '再次自动选区发出替换事件');
+  ok(emitted[0].span.start === 2 && emitted[0].span.end === 3, 'detect 坐标换算：定位到旧自动 chip 的 1 字符占位跨度');
+  ok(emitted[0].span.draftRev === 9, '携带当前 draftRev');
+  ok(emitted[0].reference.ref === 'E:\\proj\\b.c:3-4' && emitted[0].reference.label === 'b.c:3-4', '引用更新为新选区');
+
+  emitted.length = 0;
+  onMessage({ data: { type: 'insert-selection', filePath: 'E:\\proj\\c.c', startLine: 1, endLine: 1, auto: false } });
+  ok(emitted.length === 0, '手动 insert-selection 仍由 dsh-drop-caret 处理');
+
+  state = {
+    phase: 'plain',
+    draft: 'x.c:1 ',
+    draftRev: 11,
+    occurrences: [
+      { source: 'dsh-vscode-path-insert', ref: 'E:\\proj\\x.c:1', offset: 0, length: 5, label: 'x.c:1' }
+    ]
+  };
+  emitted.length = 0;
+  onMessage({ data: { type: 'insert-selection-auto', filePath: 'E:\\proj\\d.c', startLine: 7, endLine: 7 } });
+  ok(emitted.length === 1 && emitted[0].span.start === 2 && emitted[0].span.end === 2, '已有手动 chip 时按 detect 坐标追加到末尾');
 }
 
 console.log(`全部通过（${passed} 项）`);

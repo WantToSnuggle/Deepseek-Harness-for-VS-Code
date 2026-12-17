@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
   var exports = module.exports
 
   var SOURCE_NAME = 'dsh-vscode-path-insert'
+  var AUTO_SOURCE_NAME = 'dsh-vscode-path-insert-auto'
   var currentSessionId = null
   var currentActx = null
   var pending = []
@@ -29,7 +30,7 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
   }
 
   /** 在指定字符偏移处插入一个路径引用（label 显示文件名/文件夹名）。 */
-  function insertReferenceAt(actx, ref, label, offset) {
+  function insertReferenceAt(actx, ref, label, offset, sourceName) {
     var conversation = actx.get('conversation')
     if (conversation === undefined) throw new Error('conversation service unavailable')
     var input = conversation.input.for(actx)
@@ -38,12 +39,73 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
     var pos = offset < 0 || offset > draftLen ? draftLen : offset
     actx.emit('slash/input-insert-reference', {
       reference: {
-        source: SOURCE_NAME,
+        source: sourceName || SOURCE_NAME,
         ref: ref,
         label: label,
         clipboardText: ref
       },
       span: { start: pos, end: pos, draftRev: state.draftRev }
+    })
+  }
+
+  /**
+   * 把 clipboard 文本坐标换算为 detect 坐标：DSH composer 的每个引用 chip
+   * 在 detect 文本里只占 1 个占位符，而 clipboard 文本里是完整的 clipboardText。
+   * 只统计起点早于 clipboardOffset 的 chip。
+   */
+  function detectOffsetForClipboard(state, clipboardOffset) {
+    var occurrences = state.occurrences || []
+    var offset = clipboardOffset
+    for (var i = 0; i < occurrences.length; i += 1) {
+      var occ = occurrences[i]
+      if (occ.offset >= clipboardOffset) break
+      offset -= Math.max(0, (occ.length || 0) - 1)
+    }
+    return offset
+  }
+
+  /**
+   * 自动选区引用（issue #41）：只保留最新一条。
+   * 如果输入框里已有上一次自动插入的 chip，就用新选区替换它的 detect 跨度；
+   * 否则追加到输入框末尾。手动插入的路径 / 代码引用不受影响。
+   */
+  function insertAutoSelection(actx, data) {
+    var filePath = typeof data.filePath === 'string' ? data.filePath : ''
+    if (filePath === '') return
+    var conversation = actx.get('conversation')
+    if (conversation === undefined) throw new Error('conversation service unavailable')
+    var input = conversation.input.for(actx)
+    var state = input.state.getSnapshot()
+    if (state.phase !== 'plain' && state.phase !== 'claimed') return
+    var s = Number(data.startLine) || 1
+    var e = Number(data.endLine) || s
+    var suffix = s + (e > s ? '-' + e : '')
+    var ref = filePath + ':' + suffix
+    var label = basenameOf(filePath) + ':' + suffix
+    var occurrences = state.occurrences || []
+    var prev = null
+    for (var i = occurrences.length - 1; i >= 0; i -= 1) {
+      if (occurrences[i].source === AUTO_SOURCE_NAME) {
+        prev = occurrences[i]
+        break
+      }
+    }
+    var span
+    if (prev !== null) {
+      var start = detectOffsetForClipboard(state, prev.offset)
+      span = { start: start, end: start + 1, draftRev: state.draftRev }
+    } else {
+      var end = detectOffsetForClipboard(state, state.draft.length)
+      span = { start: end, end: end, draftRev: state.draftRev }
+    }
+    actx.emit('slash/input-insert-reference', {
+      reference: {
+        source: AUTO_SOURCE_NAME,
+        ref: ref,
+        label: label,
+        clipboardText: ref
+      },
+      span: span
     })
   }
 
@@ -92,7 +154,20 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
 
   function onMessage(event) {
     var data = event.data
-    if (!data || data.type !== 'insert-paths' || !Array.isArray(data.paths)) return
+    if (!data) return
+    if (data.type === 'insert-selection-auto') {
+      if (!currentActx && currentSessionId && currentCtx) {
+        currentActx = currentCtx.sessions.scope(currentSessionId)
+      }
+      if (!currentActx) return
+      try {
+        insertAutoSelection(currentActx, data)
+      } catch (error) {
+        console.error('[dsh-vscode-path-insert] auto selection insert failed:', error)
+      }
+      return
+    }
+    if (data.type !== 'insert-paths' || !Array.isArray(data.paths)) return
     console.info('[dsh-path-insert] onMessage', currentSessionId, data.paths.length, !!currentCtx)
     if (data.paths.length === 0) return
     if (!currentSessionId) {
@@ -126,16 +201,27 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
 
     // 注册引用源：让 composer 认识 source=dsh-vscode-path-insert 的引用，
     // 并提供序列化 codec（发送时把路径转成文本交给模型）。
+    // 另注册自动选区专用 source，便于识别并替换上一次自动插入的 chip。
+    var referenceCodec = {
+      clipboardText: function (ref) { return ref },
+      serialize: async function (ref) { return ref }
+    }
     ctx.effect(function () {
       return ctx.inputTriggers.registerSource({
         trigger: '@',
         name: SOURCE_NAME,
         candidates: async function () { return [] },
         onPick: function () { return undefined },
-        codec: {
-          clipboardText: function (ref) { return ref },
-          serialize: async function (ref) { return ref }
-        }
+        codec: referenceCodec
+      })
+    })
+    ctx.effect(function () {
+      return ctx.inputTriggers.registerSource({
+        trigger: '@',
+        name: AUTO_SOURCE_NAME,
+        candidates: async function () { return [] },
+        onPick: function () { return undefined },
+        codec: referenceCodec
       })
     })
 

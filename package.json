@@ -1,8 +1,8 @@
 {
   "name": "dsh-vscode-plus",
   "displayName": "DSH for VS Code Plus",
-  "description": "DeepSeek Harness (DSH) 的 VS Code 接入（社区维护分支，基于 Vithrive 上游 1.1.8）：侧边栏/标签页忠实呈现 DSH Web GUI 并自动检测启动；v0.7.13 起把 DSH 注册为 Copilot 聊天模型（含图片输入转发、模型目录兼容、失效会话恢复）；v1.0.1 起自动识别官网 Windows 桌面版；v1.1.0 起在 Remote-WSL / Remote-SSH 面板里用本机浏览器完成 DeepSeek 账号登录；v1.1.1 起面板内复制按钮经宿主剪贴板中继恢复可用；v1.2.0 资源管理器右键加入对话框引用 + 长转录浮层纠偏；v1.2.4 选中代码自动插入行号引用 + 支持 VSCodium（Open VSX）",
-  "version": "1.2.4",
+  "description": "DeepSeek Harness (DSH) 的 VS Code 接入（社区维护分支，基于 Vithrive 上游 1.1.8）：侧边栏/标签页忠实呈现 DSH Web GUI 并自动检测启动；v0.7.13 起把 DSH 注册为 Copilot 聊天模型（含图片输入转发、模型目录兼容、失效会话恢复）；v1.0.1 起自动识别官网 Windows 桌面版；v1.1.0 起在 Remote-WSL / Remote-SSH 面板里用本机浏览器完成 DeepSeek 账号登录；v1.1.1 起面板内复制按钮经宿主剪贴板中继恢复可用；v1.2.0 资源管理器右键加入对话框引用 + 长转录浮层纠偏；v1.2.4 选中代码自动插入行号引用 + 支持 VSCodium（Open VSX）；v1.2.5 自动选区引用只保留最新一条",
+  "version": "1.2.5",
   "publisher": "wanttosnuggle",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -101,7 +101,7 @@
         "dshPanel.autoInsertSelection": {
           "type": "boolean",
           "default": true,
-          "description": "选中工作区文件中的代码时，自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框（仅 DSH 侧边栏/标签页可见时生效，连续拖选防抖 300ms 只插入最终选区；关闭则仅保留右键「DSH：引用到对话」手动插入）"
+          "description": "选中工作区文件中的代码时，自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框（仅 DSH 侧边栏/标签页可见时生效，连续拖选防抖 300ms 只插入最终选区；多次选区只保留最新一条自动引用，不累积；关闭则仅保留右键「DSH：引用到对话」手动插入）"
         },
         "dshPanel.autoInstallDsh": {
           "type": "boolean",

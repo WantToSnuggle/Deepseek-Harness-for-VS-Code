@@ -2151,11 +2151,16 @@ function buildIframeHtml(url, scale, requestedFileLinkMode) {
       }
     } else if (data.type === 'insert-selection') {
       // 扩展宿主发来的「选中代码」：转发给 DSH iframe，由 dsh-drop-caret 插件插入对话框。
+      // 自动选区（auto=true）改发 insert-selection-auto，由内置 dsh-vscode-path-insert
+      // 处理为「只保留最新一条自动引用」（替换旧 chip，避免多次选区堆一堆）。
       try {
         if (!frame || !frame.contentWindow) {
           vscode.postMessage({ type: 'insert-selection-ack', status: 'no-frame', auto: !!data.auto });
         } else {
-          frame.contentWindow.postMessage(data, '*');
+          var payload = data.auto
+            ? Object.assign({}, data, { type: 'insert-selection-auto' })
+            : data;
+          frame.contentWindow.postMessage(payload, '*');
           vscode.postMessage({ type: 'insert-selection-ack', status: 'forwarded', auto: !!data.auto });
         }
       } catch (e) {
