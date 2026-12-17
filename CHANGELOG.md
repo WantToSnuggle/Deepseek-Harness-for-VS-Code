@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.4 —— 选中代码自动引用 + 支持 VSCodium
+
+- **选中代码自动插入引用（issue #41）**：在 VS Code 编辑器中选中工作区文件的一段代码后，自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框，无需右键；连续拖选 300ms 防抖只插入最终选区，选区清空后重置去重键；新增 `dshPanel.autoInsertSelection`（默认 `true`）可关闭，仅保留右键「DSH：引用到对话」。自动插入静默生效，不弹通知。
+- **支持 VSCodium（issue #42）**：扩展同步发布到 Open VSX，VSCodium 可在扩展面板搜索「DSH for VS Code Plus」安装并接收更新。
+
 ## 1.2.3 —— 合并上游 1.1.4–1.1.8
 
 - **Copilot 桥接**：当前轮图片输入转发（PNG/JPEG/WebP/GIF，旧版 DSH 拒绝时回退纯文本）；DSH 会话失效自动恢复；续聊清理「用户：」前缀与回答可见占位标记。

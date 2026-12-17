@@ -17,6 +17,11 @@
 
 ## 🆕 最近版本新增功能
 
+### v1.2.4 —— 选中代码自动引用 + 支持 VSCodium
+
+- **选中代码自动插入引用（issue #41）**：在编辑器中选中工作区文件的一段代码后，自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框，无需右键；连续拖选 300ms 防抖只插入最终选区；可用 `dshPanel.autoInsertSelection` 关闭。
+- **支持 VSCodium（issue #42）**：同步发布到 [Open VSX](https://open-vsx.org/extension/wanttosnuggle/dsh-vscode-plus)，VSCodium 可直接在扩展市场搜索「DSH for VS Code Plus」安装并自动更新。
+
 ### v1.2.3 —— 合并上游 1.1.4–1.1.8
 
 - **Copilot 桥接**：声明并转发当前轮图片输入（PNG/JPEG/WebP/GIF，旧版 DSH 拒绝时回退纯文本）；DSH 会话失效时自动新建会话并回放上下文；续聊不附加「用户：」前缀、回答改用不可见产地标记，清理展示噪声。
@@ -95,13 +100,15 @@
 
 ## 🚀 快速安装
 
-> 本分支是社区维护版，扩展 ID 为 `wanttosnuggle.dsh-vscode-plus`，**已发布到 Marketplace**（[Marketplace 页面](https://marketplace.visualstudio.com/items?itemName=wanttosnuggle.dsh-vscode-plus)）；可与原版并存，但不要同时启用（会抢同一个 `dsh web` 端口与 profile）。
+> 本分支是社区维护版，扩展 ID 为 `wanttosnuggle.dsh-vscode-plus`，**已发布到 [Marketplace](https://marketplace.visualstudio.com/items?itemName=wanttosnuggle.dsh-vscode-plus) 与 [Open VSX](https://open-vsx.org/extension/wanttosnuggle/dsh-vscode-plus)**；可与原版并存，但不要同时启用（会抢同一个 `dsh web` 端口与 profile）。
 
-- **Marketplace（推荐）**：在 VS Code 扩展面板搜索 **DSH for VS Code Plus**，或在命令行执行：
+- **Marketplace（VS Code 推荐）**：在 VS Code 扩展面板搜索 **DSH for VS Code Plus**，或在命令行执行：
 
   ```bash
   code --install-extension wanttosnuggle.dsh-vscode-plus
   ```
+
+- **Open VSX（VSCodium 等）**：在扩展面板搜索 **DSH for VS Code Plus**，或从 [Open VSX 页面](https://open-vsx.org/extension/wanttosnuggle/dsh-vscode-plus) 安装；VSCodium 默认使用 Open VSX，安装后可直接在扩展面板自动更新。
 
 - **.vsix（本分支）**：从 [GitHub Releases](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/releases/latest) 下载 `dsh-vscode-plus-<版本>.vsix`，然后：
 
@@ -134,7 +141,7 @@
 - **工作区自动对接**：以 VS Code 当前工作区启动 dsh 并注册到 DSH 工作区列表（幂等，不覆盖你在 DSH 里的手动选择）；
 - **远程支持**：Remote-SSH / Dev Containers 下运行于服务器端，自动检测安装服务器端 dsh、经端口转发把面板接入本地 VS Code；
 - 面板按钮：刷新（不打断运行中的任务）/ 重启 dsh web / 在浏览器中打开；字号跟随 `editor.fontSize` 等比缩放（CSS zoom 实现，非整数倍缩放同样清晰）；
-- **发送选中内容 / 拖放文件到 DSH 对话框**（自动安装配套插件 `dsh-drop-caret`）：把文件、文件夹、代码段以 `路径:行号` 引用精确插入对话框光标处——**从 VS Code 资源管理器拖拽直接引用源文件本身**（不产生副本）；从系统文件管理器拖入时浏览器无法取得真实路径，此时才回退为工作区 `.dsh-drop/` 下的内容快照。点击 DSH 对话中的外链在系统浏览器打开（配合 DSH 插件 `dsh-open-links`）。
+- **发送选中内容 / 拖放文件到 DSH 对话框**（自动安装配套插件 `dsh-drop-caret`）：把文件、文件夹、代码段以 `路径:行号` 引用精确插入对话框光标处——**从 VS Code 资源管理器拖拽直接引用源文件本身**（不产生副本）；从系统文件管理器拖入时浏览器无法取得真实路径，此时才回退为工作区 `.dsh-drop/` 下的内容快照。**v1.2.4 起**，DSH 面板可见时在编辑器中选中工作区代码，300ms 后会**自动**插入「路径:起始行-结束行」引用（可用 `dshPanel.autoInsertSelection` 关闭），仍可右键手动插入。点击 DSH 对话中的外链在系统浏览器打开（配合 DSH 插件 `dsh-open-links`）。
 - **macOS 剪贴板快捷键修复（自动安装配套插件 `dsh-webview-clipboard`）**：修复 macOS 上面板内 ⌘C/⌘V/⌘X 失效的问题——DSH 页面以跨源 iframe 内嵌于 webview 时，浏览器的原生剪贴板默认动作不会发生。插件注入 DSH 页面后拦截这三个键并经 execCommand 显式执行。仅 macOS + 被内嵌时启用，其余环境行为不变。
 - **点击对话里的工作区文件/文件夹链接 → 在 VS Code 资源管理器中定位并打开（自动安装配套插件 `dsh-vscode-file-links`，v1.0.0 起）**：模型回答里的 `src/a.ts`、`docs/` 这类工作区相对路径链接，原本点击后会在 DSH 侧边栏打开；现在在面板内点击会改为在本窗口的**资源管理器**中定位并打开（文件同时打开编辑器，文件夹仅定位）。**前提**：目标必须位于当前 VS Code 打开的工作区内且真实存在——不满足时自动回落到原来的 DSH 侧边栏行为，绝不出现「点了没反应」。详见下文专节。
 
@@ -142,8 +149,8 @@
 
 拖拽 / 右键发送是 `dsh-drop-caret` 最常用的能力，操作如下：
 
-1. 在 VS Code 中**框选住代码块 / 文字块**；
-2. **右键**，点击 **「DeepSeek Harness: 发送选中内容到对话框」**：
+1. 在 VS Code 中**框选住代码块 / 文字块**（v1.2.4 起，DSH 面板可见时会自动发送，无需右键；下面步骤为手动方式）；
+2. **右键**，点击 **「DSH：引用到对话」**：
 
    ![右键菜单：发送选中内容到对话框](media/send-selection-menu.png)
 3. 代码块所在行数的链接（`路径:起始行-结束行`）就会被发送到对话框，插入在当前光标位置：
@@ -161,6 +168,7 @@
 | `dshPanel.host` / `dshPanel.port` | `127.0.0.1` / `3080` | 自动启动时绑定的主机与端口 |
 | `dshPanel.autoStart` | `true` | 未运行时是否自动启动 dsh |
 | `dshPanel.autoRegisterWorkspace` | `true` | 是否把当前工作区自动注册为 DSH 工作区 |
+| `dshPanel.autoInsertSelection` | `true` | 选中工作区代码后是否自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框（300ms 防抖；关闭后仅保留右键手动引用） |
 | `dshPanel.autoInstallDsh` | `true` | 未安装 dsh 时是否提示并代为安装 |
 | `dshPanel.dshCommand` | `dsh` | dsh 命令（可填完整路径） |
 | `dshPanel.remoteAuthProxy` | `true` | Remote-SSH / Dev Containers 下是否启用受管认证代理（v1.0.2 起默认启用）。共享服务器请评估：代理只监听服务器回环，但同机他人枚举到该端口可能借它访问你的 DSH |

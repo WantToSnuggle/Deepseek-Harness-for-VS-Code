@@ -2153,14 +2153,14 @@ function buildIframeHtml(url, scale, requestedFileLinkMode) {
       // 扩展宿主发来的「选中代码」：转发给 DSH iframe，由 dsh-drop-caret 插件插入对话框。
       try {
         if (!frame || !frame.contentWindow) {
-          vscode.postMessage({ type: 'insert-selection-ack', status: 'no-frame' });
+          vscode.postMessage({ type: 'insert-selection-ack', status: 'no-frame', auto: !!data.auto });
         } else {
           frame.contentWindow.postMessage(data, '*');
-          vscode.postMessage({ type: 'insert-selection-ack', status: 'forwarded' });
+          vscode.postMessage({ type: 'insert-selection-ack', status: 'forwarded', auto: !!data.auto });
         }
       } catch (e) {
         try {
-          vscode.postMessage({ type: 'insert-selection-ack', status: 'error' });
+          vscode.postMessage({ type: 'insert-selection-ack', status: 'error', auto: !!data.auto });
         } catch (e2) { /* ignore */ }
       }
     } else if (data.type === 'insert-paths') {
@@ -2935,6 +2935,7 @@ function handleWebviewMessage(msg, webview) {
     const token = typeof msg.token === 'string' ? msg.token.slice(0, 64) : '';
     revealWorkspaceTarget(msg, webview).catch(() => replyRevealResult(webview, token, false));
   } else if (msg && msg.type === 'insert-selection-ack') {
+    if (msg.auto) return;
     if (msg.status === 'forwarded') {
       vscode.window.showInformationMessage('已转发到 DSH 对话框');
     } else if (msg.status === 'no-frame') {
@@ -4884,6 +4885,41 @@ async function authStatusText() {
   return '令牌已捕获，Cookie 换发中/失败（' + mode + '受管代理 ' + s.proxy + '）';
 }
 
+/** 构造发送到 DSH 对话框的选中代码引用消息。 */
+function buildSelectionMessage(editor, auto) {
+  const selection = editor.selection;
+  const document = editor.document;
+  return {
+    type: 'insert-selection',
+    filePath: document.uri.fsPath,
+    startLine: selection.start.line + 1,
+    endLine: selection.end.line + 1,
+    content: document.getText(selection),
+    language: document.languageId,
+    auto: !!auto
+  };
+}
+
+/** 自动选区去重键；不满足自动插入条件（非工作区文件、空选区、受限模式）时返回 undefined。 */
+function selectionAutoKey(editor, activeEditor) {
+  if (!editor || editor !== activeEditor) return undefined;
+  if (vscode.workspace.isTrusted === false) return undefined;
+  const document = editor.document;
+  if (!document || !document.uri || document.uri.scheme !== 'file') return undefined;
+  if (typeof vscode.workspace.getWorkspaceFolder !== 'function' ||
+      !vscode.workspace.getWorkspaceFolder(document.uri)) return undefined;
+  const selection = editor.selection;
+  if (!selection || selection.isEmpty) return undefined;
+  return [
+    document.uri.toString(),
+    document.version,
+    selection.start.line,
+    selection.start.character,
+    selection.end.line,
+    selection.end.character
+  ].join('|');
+}
+
 function activate(context) {
   gContext = context;
   registerDshModelProvider(context);
@@ -4902,6 +4938,11 @@ function activate(context) {
       // DSH 页面（iframe）内点击外部链接时，由 dsh-open-links 插件通过
       // postMessage 逐级转发到这里，用系统默认浏览器打开。
       view.webview.onDidReceiveMessage((m) => handleWebviewMessage(m, view.webview));
+      if (typeof view.onDidChangeVisibility === 'function') {
+        view.onDidChangeVisibility(() => {
+          if (view.visible) scheduleAutoSelection();
+        });
+      }
 
       const cfgSub = vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('dshPanel')) {
@@ -4983,6 +5024,9 @@ function activate(context) {
       }
     });
     panel.webview.onDidReceiveMessage((m) => handleWebviewMessage(m, panel.webview));
+    panel.onDidChangeViewState((e) => {
+      if (e.webviewPanel && e.webviewPanel.visible) scheduleAutoSelection();
+    });
 
     await reloadTab();
   });
@@ -5082,20 +5126,15 @@ function activate(context) {
       vscode.window.showWarningMessage('请先选中代码片段');
       return;
     }
-    const document = editor.document;
-    const selectedText = document.getText(selection);
-    const filePath = document.uri.fsPath;
-    const startLine = selection.start.line + 1;
-    const endLine = selection.end.line + 1;
-    
-    const ok = await target.webview.postMessage({
-      type: 'insert-selection',
-      filePath: filePath,
-      startLine: startLine,
-      endLine: endLine,
-      content: selectedText,
-      language: document.languageId
-    });
+    // 手动发送时取消同一选区待触发的自动插入，避免防抖窗口内插入两次。
+    if (autoSelTimer) {
+      clearTimeout(autoSelTimer);
+      autoSelTimer = null;
+    }
+    autoSelSeq += 1;
+    const manualKey = selectionAutoKey(editor, editor);
+    if (manualKey) autoSelCapturedKey = manualKey;
+    const ok = await target.webview.postMessage(buildSelectionMessage(editor, false));
 
     if (ok) {
       vscode.window.showInformationMessage('已发送选中内容到 DSH，等待面板转发…');
@@ -5103,6 +5142,71 @@ function activate(context) {
       vscode.window.showErrorMessage('发送失败：DSH 面板 webview 未就绪，请先打开面板并等待加载完成');
     }
   });
+
+  // 选中代码后自动把行号引用插入当前可见的 DSH 输入框（issue #41）。
+  // 与参考实现一致：仅工作区内文件、仅 DSH 面板可见时生效，300ms 防抖，
+  // 连续拖选只插入最终选区；选区清空后重置去重键，可再次选中同一段。
+  let autoSelTimer = null;
+  let autoSelCapturedKey = null;
+  let autoSelSeq = 0;
+  function autoInsertSelectionEnabled() {
+    try {
+      return vscode.workspace.getConfiguration('dshPanel').get('autoInsertSelection', true) !== false;
+    } catch {
+      return true;
+    }
+  }
+  function visibleDshTarget() {
+    if (activeTab) return activeTab.visible ? activeTab : null;
+    if (activeView && activeView.visible) return activeView;
+    return null;
+  }
+  function scheduleAutoSelection() {
+    if (autoSelTimer) {
+      clearTimeout(autoSelTimer);
+      autoSelTimer = null;
+    }
+    if (!autoInsertSelectionEnabled()) return;
+    const editorNow = vscode.window.activeTextEditor;
+    const key = selectionAutoKey(editorNow, editorNow);
+    if (!key || key === autoSelCapturedKey) return;
+    if (!visibleDshTarget()) return;
+    const seq = ++autoSelSeq;
+    autoSelTimer = setTimeout(() => {
+      autoSelTimer = null;
+      if (seq !== autoSelSeq) return;
+      if (!autoInsertSelectionEnabled()) return;
+      const editor = vscode.window.activeTextEditor;
+      const keyNow = selectionAutoKey(editor, editor);
+      if (!keyNow || keyNow !== key) return;
+      const target = visibleDshTarget();
+      if (!target) return;
+      autoSelCapturedKey = key;
+      Promise.resolve(target.webview.postMessage(buildSelectionMessage(editor, true))).catch(() => {
+        if (autoSelCapturedKey === key) autoSelCapturedKey = null;
+      });
+    }, 300);
+  }
+  const autoSelectionSub = vscode.window.onDidChangeTextEditorSelection((event) => {
+    if (event.textEditor !== vscode.window.activeTextEditor) return;
+    if (!event.selections || event.selections.every((selection) => selection.isEmpty)) {
+      if (autoSelTimer) {
+        clearTimeout(autoSelTimer);
+        autoSelTimer = null;
+      }
+      autoSelSeq += 1;
+      autoSelCapturedKey = null;
+      return;
+    }
+    scheduleAutoSelection();
+  });
+  const autoSelectionEditorSub = vscode.window.onDidChangeActiveTextEditor(() => scheduleAutoSelection());
+  const autoSelectionDisposeSub = {
+    dispose() {
+      if (autoSelTimer) clearTimeout(autoSelTimer);
+      autoSelTimer = null;
+    }
+  };
 
   // 右键「加入对话框引用」：把资源管理器里选中的文件/文件夹作为纯路径引用追加进 DSH 输入框。
   const insertPathCmd = vscode.commands.registerCommand('dsh.insertPath', async (uri, uris) => {
@@ -5149,7 +5253,7 @@ function activate(context) {
     vscode.window.showInformationMessage('已重置 DSH 会话映射：下次提问将创建新的 DSH 会话。');
   });
 
-  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, insertPathCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd);
+  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, insertPathCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd, autoSelectionSub, autoSelectionEditorSub, autoSelectionDisposeSub);
 }
 
 function deactivate() {
@@ -5199,6 +5303,8 @@ module.exports.__internals = {
   PATH_INSERT_PLUGIN_NAME,
   buildIframeHtml,
   handleWebviewMessage,
+  buildSelectionMessage,
+  selectionAutoKey,
   resolveWorkspaceTarget,
   normalizeLinkPath,
   isInsideFolder,
