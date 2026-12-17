@@ -109,6 +109,38 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
     })
   }
 
+  /**
+   * 选区被取消/失焦：删除上一次自动插入的引用 chip（只删除 AUTO_SOURCE_NAME，
+   * 手动引用和用户输入的文字不受影响）。如果 chip 后面只剩自动补的一个空格，
+   * 一并删掉，避免空输入框残留空格。
+   */
+  function clearAutoSelection(actx) {
+    var conversation = actx.get('conversation')
+    if (conversation === undefined) return
+    var input = conversation.input.for(actx)
+    var state = input.state.getSnapshot()
+    var occurrences = state.occurrences || []
+    var prev = null
+    for (var i = occurrences.length - 1; i >= 0; i -= 1) {
+      if (occurrences[i].source === AUTO_SOURCE_NAME) {
+        prev = occurrences[i]
+        break
+      }
+    }
+    if (prev === null) return
+    var start = detectOffsetForClipboard(state, prev.offset)
+    var tailIndex = prev.offset + (prev.length || 0)
+    var removeTailSpace = state.draft.charAt(tailIndex) === ' ' && tailIndex === state.draft.length - 1
+    actx.emit('slash/input-insert-text', {
+      text: '',
+      span: {
+        start: start,
+        end: start + 1 + (removeTailSpace ? 1 : 0),
+        draftRev: state.draftRev
+      }
+    })
+  }
+
   async function insertPaths(ctx, paths) {
     if (!currentSessionId) {
       pending = pending.concat(paths)
@@ -164,6 +196,18 @@ window.__ModuleLoader__.load({ id: 'dsh-vscode-path-insert', factory: function (
         insertAutoSelection(currentActx, data)
       } catch (error) {
         console.error('[dsh-vscode-path-insert] auto selection insert failed:', error)
+      }
+      return
+    }
+    if (data.type === 'clear-auto-selection') {
+      if (!currentActx && currentSessionId && currentCtx) {
+        currentActx = currentCtx.sessions.scope(currentSessionId)
+      }
+      if (!currentActx) return
+      try {
+        clearAutoSelection(currentActx)
+      } catch (error) {
+        console.error('[dsh-vscode-path-insert] auto selection clear failed:', error)
       }
       return
     }

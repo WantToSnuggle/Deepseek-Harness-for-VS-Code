@@ -115,6 +115,7 @@ console.log('[4] 面板 HTML 转发脚本带 auto 标记');
   const html = I.buildIframeHtml('http://127.0.0.1:3080', 1, 'revealAndOpen');
   ok(html.includes("insert-selection-ack") && html.includes('auto: !!data.auto'), 'insert-selection ack 回传 auto 标记');
   ok(html.includes('insert-selection-auto'), '自动选区转发为 insert-selection-auto，交由内置插件替换旧 chip');
+  ok(html.includes("data.type === 'clear-auto-selection'"), '面板中继转发 clear-auto-selection 清除消息');
 }
 
 console.log('[5] dsh-vscode-path-insert 自动选区只保留最新一条');
@@ -136,9 +137,13 @@ console.log('[5] dsh-vscode-path-insert 自动选区只保留最新一条');
   let slotDef = null;
   let state = { phase: 'plain', draft: '', draftRev: 1, occurrences: [] };
   const emitted = [];
+  const emittedText = [];
   const actx = {
     get: (name) => (name === 'conversation' ? conversation : undefined),
-    emit: (type, payload) => { if (type === 'slash/input-insert-reference') emitted.push(payload); }
+    emit: (type, payload) => {
+      if (type === 'slash/input-insert-reference') emitted.push(payload);
+      else if (type === 'slash/input-insert-text') emittedText.push(payload);
+    }
   };
   const input = {
     state: { getSnapshot: () => state },
@@ -197,6 +202,32 @@ console.log('[5] dsh-vscode-path-insert 自动选区只保留最新一条');
   emitted.length = 0;
   onMessage({ data: { type: 'insert-selection-auto', filePath: 'E:\\proj\\d.c', startLine: 7, endLine: 7 } });
   ok(emitted.length === 1 && emitted[0].span.start === 2 && emitted[0].span.end === 2, '已有手动 chip 时按 detect 坐标追加到末尾');
+
+  // 取消选区：只删除自动 chip（连同自动补的尾随空格），手动 chip 保留。
+  state = {
+    phase: 'plain',
+    draft: 'x.c:1 a.c:10-12 ',
+    draftRev: 12,
+    occurrences: [
+      { source: 'dsh-vscode-path-insert', ref: 'E:\\proj\\x.c:1', offset: 0, length: 5, label: 'x.c:1' },
+      { source: 'dsh-vscode-path-insert-auto', ref: 'E:\\proj\\a.c:10-12', offset: 6, length: 9, label: 'a.c:10-12' }
+    ]
+  };
+  emittedText.length = 0;
+  onMessage({ data: { type: 'clear-auto-selection' } });
+  ok(emittedText.length === 1, '清除消息发出 insert-text 空串事件');
+  ok(emittedText[0].text === '' && emittedText[0].span.start === 2 && emittedText[0].span.end === 4 && emittedText[0].span.draftRev === 12, '清除跨度覆盖自动 chip + 尾随空格（detect 2..4）');
+
+  // 没有自动 chip 时清除消息无操作。
+  emittedText.length = 0;
+  state = {
+    phase: 'plain',
+    draft: '',
+    draftRev: 13,
+    occurrences: []
+  };
+  onMessage({ data: { type: 'clear-auto-selection' } });
+  ok(emittedText.length === 0, '无自动引用时清除消息不产生编辑');
 }
 
 console.log(`全部通过（${passed} 项）`);

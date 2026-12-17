@@ -2,6 +2,11 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。完整提交历史见 [GitHub](https://github.com/WantToSnuggle/Deepseek-Harness-for-VS-Code/commits/main)。
 
+## 1.2.6 —— 标签页右键引用到对话 + 取消选区自动清除
+
+- **编辑器标签页右键菜单新增「DSH：引用到对话」**：在 `editor/title/context` 中提供置顶入口（`navigation@-1`），右键文件标签页即可把该文件作为纯路径引用插入 DSH 输入框；同时兼容标签页菜单传入的 `resourceUri` / `uri` 参数形态。
+- **取消选区自动清除引用**：自动插入引用后，若编辑器选区被清空、编辑器失焦/切换到无选区文件，扩展会通知 DSH 面板移除上一次自动插入的引用 chip（手动引用和已输入文字不受影响）；`dsh-vscode-path-insert` 升级到 0.1.8。
+
 ## 1.2.5 —— 自动选区引用只保留最新一条
 
 - **修复多次选区堆积引用**：自动选区引用（`insert-selection-auto`）交给内置插件 `dsh-vscode-path-insert` 处理；输入框里已有上一次自动插入的引用时，用新选区原地替换旧引用 chip（保留手动插入的路径/代码引用），不再每次选择都追加一条。`dsh-vscode-path-insert` 升级到 0.1.7。

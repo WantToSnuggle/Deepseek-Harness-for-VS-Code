@@ -1,7 +1,7 @@
 {
   "name": "dsh-vscode-path-insert",
-  "version": "0.1.7",
-  "description": "DeepSeek Harness 插件：把 VS Code 资源管理器选中的文件/文件夹作为纯路径引用插入输入框（不带行号）；自动选区引用只保留最新一条。",
+  "version": "0.1.8",
+  "description": "DeepSeek Harness 插件：把 VS Code 资源管理器选中的文件/文件夹作为纯路径引用插入输入框（不带行号）；自动选区引用只保留最新一条，取消选区时自动移除。",
   "keywords": [
     "deepseek",
     "harness",

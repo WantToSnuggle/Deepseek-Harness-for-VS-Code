@@ -2168,6 +2168,13 @@ function buildIframeHtml(url, scale, requestedFileLinkMode) {
           vscode.postMessage({ type: 'insert-selection-ack', status: 'error', auto: !!data.auto });
         } catch (e2) { /* ignore */ }
       }
+    } else if (data.type === 'clear-auto-selection') {
+      // 选区被取消/失焦：由内置插件移除上一次自动插入的引用 chip（手动引用不受影响）。
+      try {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage({ type: 'clear-auto-selection' }, '*');
+        }
+      } catch (e) { /* ignore */ }
     } else if (data.type === 'insert-paths') {
       // 扩展宿主发来的「资源管理器路径引用」：转发给 DSH iframe，由
       // dsh-vscode-path-insert 插件把纯路径插入对话框。
@@ -5154,6 +5161,21 @@ function activate(context) {
   let autoSelTimer = null;
   let autoSelCapturedKey = null;
   let autoSelSeq = 0;
+  let autoSelActive = false;
+  // 选区被取消/失焦或当前编辑器不再有有效选区时，通知 DSH 面板移除上一次自动插入的引用。
+  function clearAutoSelection() {
+    if (autoSelTimer) {
+      clearTimeout(autoSelTimer);
+      autoSelTimer = null;
+    }
+    autoSelSeq += 1;
+    autoSelCapturedKey = null;
+    if (!autoSelActive) return;
+    autoSelActive = false;
+    const target = activeTab || activeView;
+    if (!target) return;
+    Promise.resolve(target.webview.postMessage({ type: 'clear-auto-selection' })).catch(() => {});
+  }
   function autoInsertSelectionEnabled() {
     try {
       return vscode.workspace.getConfiguration('dshPanel').get('autoInsertSelection', true) !== false;
@@ -5174,7 +5196,11 @@ function activate(context) {
     if (!autoInsertSelectionEnabled()) return;
     const editorNow = vscode.window.activeTextEditor;
     const key = selectionAutoKey(editorNow, editorNow);
-    if (!key || key === autoSelCapturedKey) return;
+    if (!key) {
+      clearAutoSelection();
+      return;
+    }
+    if (key === autoSelCapturedKey) return;
     if (!visibleDshTarget()) return;
     const seq = ++autoSelSeq;
     autoSelTimer = setTimeout(() => {
@@ -5187,20 +5213,19 @@ function activate(context) {
       const target = visibleDshTarget();
       if (!target) return;
       autoSelCapturedKey = key;
+      autoSelActive = true;
       Promise.resolve(target.webview.postMessage(buildSelectionMessage(editor, true))).catch(() => {
-        if (autoSelCapturedKey === key) autoSelCapturedKey = null;
+        if (autoSelCapturedKey === key) {
+          autoSelCapturedKey = null;
+          autoSelActive = false;
+        }
       });
     }, 300);
   }
   const autoSelectionSub = vscode.window.onDidChangeTextEditorSelection((event) => {
     if (event.textEditor !== vscode.window.activeTextEditor) return;
     if (!event.selections || event.selections.every((selection) => selection.isEmpty)) {
-      if (autoSelTimer) {
-        clearTimeout(autoSelTimer);
-        autoSelTimer = null;
-      }
-      autoSelSeq += 1;
-      autoSelCapturedKey = null;
+      clearAutoSelection();
       return;
     }
     scheduleAutoSelection();
@@ -5213,7 +5238,7 @@ function activate(context) {
     }
   };
 
-  // 右键「加入对话框引用」：把资源管理器里选中的文件/文件夹作为纯路径引用追加进 DSH 输入框。
+  // 右键「引用到对话」：把资源管理器选中项或编辑器标签页对应的文件/文件夹作为纯路径引用追加进 DSH 输入框。
   const insertPathCmd = vscode.commands.registerCommand('dsh.insertPath', async (uri, uris) => {
     const target = activeTab || activeView;
     if (!target) {
@@ -5223,7 +5248,11 @@ function activate(context) {
     const picked = Array.isArray(uris) && uris.length > 0 ? uris : (uri ? [uri] : []);
     const paths = [];
     for (const item of picked) {
-      const fsPath = item && item.fsPath ? item.fsPath : undefined;
+      // 资源管理器/编辑区菜单直接传 Uri；标签页菜单等场景可能包在 resourceUri / uri 字段里。
+      const resource = item && item.fsPath
+        ? item
+        : (item && item.resourceUri && item.resourceUri.fsPath ? item.resourceUri : (item && item.uri && item.uri.fsPath ? item.uri : null));
+      const fsPath = resource ? resource.fsPath : undefined;
       if (!fsPath) continue;
       let kind = 'file';
       try { if (fs.statSync(fsPath).isDirectory()) kind = 'folder'; } catch { /* 保留 file */ }
