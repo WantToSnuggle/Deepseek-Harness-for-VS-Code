@@ -206,6 +206,13 @@ async function main() {
   const echo2 = await request(pport, 'POST', '/api/echo', { body: '2', headers: { 'content-type': 'text/plain' } });
   ok(echo2.status === 200, '重启后 API 继续可用');
 
+  // 服务端只让已缓存 Cookie 失效（令牌不变）：请求先 401，代理重换 Cookie 后必须
+  // 带原始请求体重放，否则第二次转发为空 body（POST 会挂起或丢数据）。
+  dsh2.minted.clear();
+  const replayBody = JSON.stringify({ replay: '请求体必须完整重放', n: 123 });
+  const replay = await request(pport, 'POST', '/api/echo', { body: replayBody, headers: { 'content-type': 'application/json' } });
+  ok(replay.status === 200 && JSON.parse(replay.body).echoed === replayBody, '401 重换 Cookie 后完整重放 POST 请求体');
+
   console.log('[5] SSE 流式转发不被缓冲');
   const t0 = Date.now();
   const stream = await request(pport, 'GET', '/api/stream');

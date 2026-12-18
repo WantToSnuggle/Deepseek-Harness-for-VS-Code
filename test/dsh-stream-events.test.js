@@ -157,5 +157,73 @@ console.log('[6] applyDshEvents：异常与边界');
   ok(filtered.lastSeq === 5 && progress.texts.length === 1, '游标之后的事件才回写');
 }
 
-console.log('\n全部通过：' + passed + ' 项断言 ✓');
-process.exit(0);
+console.log('[7] 重复投递回放游标与去重条件');
+{
+  // 历史只有上一轮时：回放起点应在上轮 turn/end，而不是 turn/start - 1；否则会重放上一轮答案。
+  const prevTurn = [
+    { seq: 1, type: 'turn/start' },
+    { seq: 2, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '旧答案' }] } } },
+    { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  ];
+  ok(I.replayBaseSeq(prevTurn) === 3, '无显式游标时回放起点取上轮 turn/end 的 seq');
+  const ongoingNext = prevTurn.concat([
+    { seq: 4, type: 'turn/start' },
+    { seq: 5, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '新答案' }] } } }
+  ]);
+  ok(I.replayBaseSeq(ongoingNext) === 3, '已出现新 turn/start 但尚未结束时仍从上一轮结束点开始捕获新回合');
+  const progress = collector();
+  const res = I.applyDshEvents(ongoingNext, { lastSeq: I.replayBaseSeq(ongoingNext), started: false, emitted: false }, progress);
+  ok(progress.texts.length === 1 && progress.texts[0] === '新答案' && res.ended === false, '从回放起点只回写新回合内容，不重放旧答案');
+
+  const now = Date.now();
+  const base = { dshSessionId: 's1', workspacePath: '/w', lastUserText: '继续', lastAttachSig: '', lastUsedAt: now };
+  ok(I.canReplayPendingDshRequest({ ...base, pending: true }, '/w', '继续', '', now + 1000), '进行中的同题重复投递允许回放');
+  ok(!I.canReplayPendingDshRequest({ ...base, pending: false, completed: true }, '/w', '继续', '', now + 1000), '已完成回合不按同文去重回放旧答案');
+  ok(!I.canReplayPendingDshRequest({ ...base, pending: true, lastUserText: '其他' }, '/w', '继续', '', now + 1000), '不同提问不回放');
+  ok(!I.canReplayPendingDshRequest({ ...base, pending: true, lastUsedAt: now - 21000 }, '/w', '继续', '', now), '超过 20 秒的 pending 不回放');
+}
+
+(async () => {
+  console.log('[8] 初始游标读取失败：重试成功或抛错，绝不回退为 0');
+  {
+    let calls = 0;
+    const hist = {
+      events: [
+        { seq: 1, type: 'turn/start' },
+        { seq: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } }
+      ]
+    };
+    const pre = await I.fetchSessionHistoryWithRetry('base', 'sid', {
+      attempts: 3,
+      retryDelayMs: 1,
+      fetchSessionHistory: async () => {
+        calls += 1;
+        if (calls < 3) throw new Error('暂时读取失败');
+        return hist;
+      }
+    });
+    ok(calls === 3 && I.maxDshEventSeq(pre.events) === 3, '临时失败重试成功后取得真实最大游标');
+
+    let failedCalls = 0;
+    let caught = null;
+    try {
+      await I.fetchSessionHistoryWithRetry('base', 'sid', {
+        attempts: 2,
+        retryDelayMs: 1,
+        fetchSessionHistory: async () => {
+          failedCalls += 1;
+          throw new Error('持续读取失败');
+        }
+      });
+    } catch (e) {
+      caught = e;
+    }
+    ok(failedCalls === 2 && caught && /持续读取失败/.test(caught.message), '连续失败时抛错，不返回 0 作为游标');
+  }
+
+  console.log('\n全部通过：' + passed + ' 项断言 ✓');
+  process.exit(0);
+})().catch((e) => {
+  console.error(e && e.stack ? e.stack : e);
+  process.exit(1);
+});

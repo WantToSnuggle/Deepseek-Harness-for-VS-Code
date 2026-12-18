@@ -116,6 +116,8 @@ console.log('[4] 面板 HTML 转发脚本带 auto 标记');
   ok(html.includes("insert-selection-ack") && html.includes('auto: !!data.auto'), 'insert-selection ack 回传 auto 标记');
   ok(html.includes('insert-selection-auto'), '自动选区转发为 insert-selection-auto，交由内置插件替换旧 chip');
   ok(html.includes("data.type === 'clear-auto-selection'"), '面板中继转发 clear-auto-selection 清除消息');
+  ok(html.includes("dsh-webview-focus") && html.includes("addEventListener('focus'") && html.includes("addEventListener('blur'"),
+    '面板窗口/iframe 焦点变化会通知宿主清除自动引用');
 }
 
 console.log('[5] dsh-vscode-path-insert 自动选区只保留最新一条');

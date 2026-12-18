@@ -6,5 +6,6 @@ PUBLISHING.md
 .vscode/**
 node_modules/**
 .git/**
+.codegraph/**
 test/**
 proxy/*.log

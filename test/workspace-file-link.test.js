@@ -155,7 +155,8 @@ ok(I.jsonForScript('a</script><b>') === '"a\\u003c/script\\u003e\\u003cb\\u003e"
 
 // ── [4] 宿主侧路径解析 ───────────────────────────────────────────
 console.log('[4] 工作区路径解析');
-const outsideProbe = path.join(os.tmpdir(), 'dsh-outside-probe.txt');
+const outsideDir = fs.mkdtempSync(path.join(path.dirname(REPO), '.dsh-outside-'));
+const outsideProbe = path.join(outsideDir, 'dsh-outside-probe.txt');
 fs.writeFileSync(outsideProbe, 'x');
 vscodeStub.workspace.workspaceFolders = [{ uri: fileUri(REPO) }];
 (async function run() {
@@ -261,7 +262,7 @@ vscodeStub.workspace.workspaceFolders = [{ uri: fileUri(REPO) }];
   fs.rmSync(profileDir, { recursive: true, force: true });
 
   fs.rmSync(tmp, { recursive: true, force: true });
-  fs.rmSync(outsideProbe, { force: true });
+  fs.rmSync(outsideDir, { recursive: true, force: true });
   console.log('\n全部通过：' + passed + ' 项断言 ✓');
   process.exit(0);
 })().catch((e) => {

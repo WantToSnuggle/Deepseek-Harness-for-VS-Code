@@ -191,7 +191,19 @@ window.__ModuleLoader__.load({ id: 'dsh-webview-popover-fix', factory: function 
     touched.clear()
   }
 
-  function onPointerDown() {
+  function onPointerDown(event) {
+    // 点击发生在被纠偏浮层内部时保留定位样式：若此刻清掉，元素会在 pointerup 前
+    // 跳回视口外，导致浮层内按钮 click 丢失、160ms 后又再次纠偏抖动。
+    var target = event && event.target;
+    if (target && target.nodeType === 1) {
+      var insideTouched = false
+      touched.forEach(function (_anchor, el) {
+        if (!insideTouched && (el === target || (typeof el.contains === 'function' && el.contains(target)))) {
+          insideTouched = true
+        }
+      })
+      if (insideTouched) return
+    }
     clearTouched()
     scheduleScan()
   }

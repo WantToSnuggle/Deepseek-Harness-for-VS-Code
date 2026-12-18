@@ -6,7 +6,7 @@
 
 一个零依赖的 VS Code 扩展，把 **DeepSeek Harness (DSH)** 接入 VS Code 的两种形态：
 
-1. **忠实窗口**：把 DSH 的 Web GUI 原样内嵌到 VS Code 侧边栏 / 辅助侧边栏 / 编辑器标签页，自动检测、启动 DSH 服务——不注入脚本、不改写界面、不拦截交互，不影响你对 DSH 的页面组织、第三方插件装配等任何二次开发行为；
+1. **忠实窗口**：把 DSH 的 Web GUI 原样内嵌到 VS Code 侧边栏 / 辅助侧边栏 / 编辑器标签页，自动检测 DSH 服务——打开面板默认不自动启动，未运行时显示「启动 DeepSeek Harness」按钮，点击后再启动；不注入脚本、不改写界面、不拦截交互，不影响你对 DSH 的页面组织、第三方插件装配等任何二次开发行为；
 2. **Copilot 桥接（v0.7.13 起）**：把 DSH 注册为 VS Code 聊天模型——模型选择器里出现 **DeepSeek Harness 下属模型** 条目（`DSH (DeepSeek Harness)` 跟随 DSH 设置里的默认模型，其余条目固定对应 DeepSeek 官方现役模型，条目名随 DeepSeek 模型版本更新），选中即可在 Copilot Chat 里借助 DSH 强大的任务编排与工具调用能力解题。
 
 > **Copilot 桥接不影响「忠实窗口」形态**——它只是为便捷编程而做的功能提升；你不选这些模型条目时，一切与没有桥接功能时完全一样。
@@ -16,6 +16,15 @@
 > **版本适配**：本扩展 **v0.8.34 起**适配 **dsh v0.1.2-rc.1 及以上版本**——自动完成该版本起新增的 Web 浏览器认证（扩展受管认证代理，面板与 Copilot 桥接全程免登录、免打扰，详见下文「dsh web 浏览器认证」）；同时**向下兼容**未启用认证的旧版 dsh（启动参数探测、RPC 端点新旧格式自动回退）。**1.0.0 起**同步适配 **dsh 0.2.x** 的回答事件通道（`assistant/message`，旧的 `assistant/chunk` 仍兼容），并跟随 DeepSeek 现役模型（`deepseek-flash` = V4.1-Flash、`deepseek-v4-pro`）。
 
 ## 🆕 最近版本新增功能
+
+### v1.3.0 —— 多窗口共享 + 全量审查修复
+
+- **重启/启动按钮竞态修复**：点击「重启 dsh web」或「启动 DeepSeek Harness」后，后台共享令牌同步不再在启动/重启进行中提前重载面板，避免把加载页覆盖成「未启动/已停止」引导页；完成后正常进入 DSH 面板，其他窗口仍会自动同步新令牌并重载。
+- **全量审查修复**：Copilot 冷启动代理解析、401 后请求体重放、关闭内置插件时清理 profile 依赖与副本、合成请求识别、长转录浮层点击纠偏、认证引导精简、模型映射并发合并、代理 HTTPS 上游、共享锁超时阈值与 Windows 跨盘测试等 12 项问题均已修复。
+- **多窗口复用同一个 dsh web**：第一个窗口在后台以脱离 VS Code 窗口的方式启动 dsh，并把地址、PID、访问令牌写入仅当前用户可读的共享状态与私有日志；其他窗口打开面板默认不自动接入，点击「启动 DeepSeek Harness」按钮后复用该实例并静默完成认证，不再重复启动。关闭任意窗口不会中断服务。
+- **跨窗口协调**：首次启动、重启和内置插件安装通过跨进程文件锁串行化；共享重启后其他窗口会自动读取新令牌并重载面板。重启、停止前通过窗口租约提示是否影响其他窗口的任务。任一窗口停止共享 dsh web 后，其他已打开面板的窗口会自动切换到带启动按钮的「已停止」页，不会停留在「重新连接中」。
+- **显式停止与外部实例复用**：新增命令「DeepSeek Harness: 停止共享 dsh web」，位于面板标题栏重启按钮旁；配置 `dshPanel.externalLogPath` 可读取外部启动 dsh 的日志末尾认证链接，自动接管并共享给其他窗口。新增 `dshPanel.shareAcrossWindows`（默认 `true`）；共享模式下 `dshPanel.killOnDispose` 默认改为 `false`（服务脱离窗口存活，需要时用停止命令结束）。
+- **打开默认不启动 / 不自动接入**：打开侧边栏或标签页时，若 dsh web 未运行则显示未启动页和「启动 DeepSeek Harness」按钮，不再自动拉起服务；即使其他窗口已经启动共享 dsh，新窗口也先显示启动按钮，点击后才复用已有实例或启动服务并加载面板。已手动停止时同样显示启动按钮，启动后清除停止标记；Copilot 模型桥接是否自动启动改由 `dshPanel.autoStart` 控制（默认关闭）。
 
 ### v1.2.6 —— 标签页右键引用到对话 + 取消选区自动清除
 
@@ -129,7 +138,7 @@
 
 - **上游官方版（Marketplace）**：搜索 **DeepSeek Harness for VSCode** 一键安装（[Marketplace 页面](https://marketplace.visualstudio.com/items?itemName=vithrive.deepseek-harness-vscode)）；注意上游版**不含**本分支的 dsh 0.3.x 围栏修复、右键引用与浮层纠偏。
 
-安装后 `Ctrl+Shift+P` → `Reload Window`。打开面板时扩展会自动检测并启动 DSH（未安装会提示并代为执行 `npm install -g @deepseek-ai/dsh`）；如果装的是**官网 Windows 桌面版**，扩展会直接用它自带的内置 CLI 启动，**不需要 npm / Node**（见下节）。
+安装后 `Ctrl+Shift+P` → `Reload Window`。打开面板时扩展会检测 DSH，未运行则显示「启动 DeepSeek Harness」按钮，点击后再启动（未安装会提示并代为执行 `npm install -g @deepseek-ai/dsh`）；如果装的是**官网 Windows 桌面版**，扩展会直接用它自带的内置 CLI 启动，**不需要 npm / Node**（见下节）。
 
 ### 官网 Windows 桌面版（v1.0.1 起自动支持）
 
@@ -146,10 +155,10 @@
 ## 🪟 忠实窗口（面板）
 
 - 把 DSH Web GUI 原样内嵌到侧边栏 / 辅助侧边栏 / **编辑器标签页**（标签页可 Pin 住；与侧边栏「单活动视图」自动让位，规避 DSH 前端 webview 单实例限制）；
-- **自动检测 / 自动启动 / 自动安装** dsh，服务就绪后再渲染，避免白屏；
+- **自动检测 / 点击启动 / 自动安装** dsh，服务就绪后再渲染，避免白屏；打开面板或标签页默认不自动启动，也不会自动接入其他窗口已启动的共享实例，点击「启动 DeepSeek Harness」按钮后才连接/启动；
 - **工作区自动对接**：以 VS Code 当前工作区启动 dsh 并注册到 DSH 工作区列表（幂等，不覆盖你在 DSH 里的手动选择）；
 - **远程支持**：Remote-SSH / Dev Containers 下运行于服务器端，自动检测安装服务器端 dsh、经端口转发把面板接入本地 VS Code；
-- 面板按钮：刷新（不打断运行中的任务）/ 重启 dsh web / 在浏览器中打开；字号跟随 `editor.fontSize` 等比缩放（CSS zoom 实现，非整数倍缩放同样清晰）；
+- 面板按钮：启动 DeepSeek Harness（未运行时显示）/ 刷新（不打断运行中的任务）/ 重启 dsh web / 停止共享 dsh web / 在标签页或浏览器中打开；字号跟随 `editor.fontSize` 等比缩放（CSS zoom 实现，非整数倍缩放同样清晰）；
 - **发送选中内容 / 拖放文件到 DSH 对话框**（自动安装配套插件 `dsh-drop-caret`）：把文件、文件夹、代码段以 `路径:行号` 引用精确插入对话框光标处——**从 VS Code 资源管理器拖拽直接引用源文件本身**（不产生副本）；从系统文件管理器拖入时浏览器无法取得真实路径，此时才回退为工作区 `.dsh-drop/` 下的内容快照。**v1.2.4 起**，DSH 面板可见时在编辑器中选中工作区代码，300ms 后会**自动**插入「路径:起始行-结束行」引用（可用 `dshPanel.autoInsertSelection` 关闭）；**v1.2.5 起**多次选区只保留最新一条自动引用（原地替换旧引用），仍可右键手动插入。点击 DSH 对话中的外链在系统浏览器打开（配合 DSH 插件 `dsh-open-links`）。
 - **macOS 剪贴板快捷键修复（自动安装配套插件 `dsh-webview-clipboard`）**：修复 macOS 上面板内 ⌘C/⌘V/⌘X 失效的问题——DSH 页面以跨源 iframe 内嵌于 webview 时，浏览器的原生剪贴板默认动作不会发生。插件注入 DSH 页面后拦截这三个键并经 execCommand 显式执行。仅 macOS + 被内嵌时启用，其余环境行为不变。
 - **点击对话里的工作区文件/文件夹链接 → 在 VS Code 资源管理器中定位并打开（自动安装配套插件 `dsh-vscode-file-links`，v1.0.0 起）**：模型回答里的 `src/a.ts`、`docs/` 这类工作区相对路径链接，原本点击后会在 DSH 侧边栏打开；现在在面板内点击会改为在本窗口的**资源管理器**中定位并打开（文件同时打开编辑器，文件夹仅定位）。**前提**：目标必须位于当前 VS Code 打开的工作区内且真实存在——不满足时自动回落到原来的 DSH 侧边栏行为，绝不出现「点了没反应」。详见下文专节。
@@ -175,13 +184,15 @@
 | --- | --- | --- |
 | `dshPanel.url` | `http://127.0.0.1:3080` | 面板连接的 DSH 地址。Remote-SSH 下在「远程」设置中填写服务器端地址；它与自动启动的 `dshPanel.port` 独立 |
 | `dshPanel.host` / `dshPanel.port` | `127.0.0.1` / `3080` | 自动启动时绑定的主机与端口 |
-| `dshPanel.autoStart` | `true` | 未运行时是否自动启动 dsh |
+| `dshPanel.autoStart` | `false` | 仅控制 Copilot 模型调用等非面板场景是否允许自动启动 dsh；打开面板始终不自动启动，需点击面板中的「启动 DeepSeek Harness」按钮或顶部重启按钮 |
 | `dshPanel.autoRegisterWorkspace` | `true` | 是否把当前工作区自动注册为 DSH 工作区 |
 | `dshPanel.autoInsertSelection` | `true` | 选中工作区代码后是否自动把「路径:起始行-结束行」引用插入当前可见的 DSH 输入框（300ms 防抖；多次选区只保留最新一条自动引用；关闭后仅保留右键手动引用） |
 | `dshPanel.autoInstallDsh` | `true` | 未安装 dsh 时是否提示并代为安装 |
 | `dshPanel.dshCommand` | `dsh` | dsh 命令（可填完整路径） |
 | `dshPanel.remoteAuthProxy` | `true` | Remote-SSH / Dev Containers 下是否启用受管认证代理（v1.0.2 起默认启用）。共享服务器请评估：代理只监听服务器回环，但同机他人枚举到该端口可能借它访问你的 DSH |
-| `dshPanel.killOnDispose` | `true` | 扩展停用时是否结束它启动的 dsh |
+| `dshPanel.shareAcrossWindows` | `true` | 多窗口共享同一个回环地址上的 dsh web（v1.3.0）：首个窗口脱离窗口启动，其他窗口复用共享状态与令牌；关闭窗口不中断服务 |
+| `dshPanel.externalLogPath` | 空 | 可选：外部启动 dsh 时若把 stdout/stderr 重定向到文件，填写该日志路径以自动读取末尾 `dsh web: ...?token=...` 并共享给其他窗口（文件应仅当前用户可读） |
+| `dshPanel.killOnDispose` | `false`（共享模式） | 扩展停用时是否结束它启动的 dsh。共享模式默认 `false`，服务跨窗口存活，需要时用命令「DeepSeek Harness: 停止共享 dsh web」；非共享模式仍默认 `true` |
 | `dshPanel.openSystemBrowser` | `false` | 扩展启动 dsh 时是否保留弹系统浏览器的旧行为 |
 | `dshPanel.installClipboardPlugin` | `true` | 自动安装内置 `dsh-webview-clipboard` 插件（v0.3.0 起：跨平台把面板内 `navigator.clipboard.writeText` 经宿主中继写入剪贴板，修复复制按钮静默失效；并修复 macOS 面板内编辑快捷键）。怀疑影响 dsh web 启动时可关闭对比 |
 | `dshPanel.installOpenExternalPlugin` | `true` | 自动安装内置 `dsh-vscode-open-external` 插件（v1.1.0 起）：面板内 `window.open`（典型：DeepSeek 账号登录授权页）改在本机系统浏览器打开——Remote-WSL / Remote-SSH 下由你的 Windows 浏览器打开 |
@@ -250,7 +261,7 @@ dsh `0.1.2-rc` 起为 Web GUI 启用了浏览器认证：每次 `dsh web` 启动
 
 默认受管链路适用于 VS Code 提供的**私有回环转发**。若实际转发为非回环 HTTPS 域名，DSH 默认可能返回 403；扩展不会自动将该域名加入信任范围，也不会重写不匹配的 `Origin`。请使用私有回环转发（或 `ssh -L` 后在本机窗口连接），不要为排障公开端口或关闭 DSH 的安全检查。
 
-如果 DSH 跑在另一台机器、且不是通过 VS Code Remote 连接的，可手动建隧道：`ssh -L 3080:127.0.0.1:3080 user@server`，并把 `dshPanel.autoStart` 设为 `false`。
+如果 DSH 跑在另一台机器、且不是通过 VS Code Remote 连接的，可手动建隧道：`ssh -L 3080:127.0.0.1:3080 user@server`，打开面板即可复用已运行的服务（面板默认不自动启动；需要 Copilot 模型调用时自动启动可把 `dshPanel.autoStart` 设为 `true`）。
 
 ---
 

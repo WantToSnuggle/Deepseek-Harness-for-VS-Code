@@ -6,22 +6,29 @@ const crypto = require('crypto');
 const { spawn, exec, execFile } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const sharedService = require('./shared-service');
 
 const VIEW_ID = 'dsh.webview';
 const DEFAULT_URL = 'http://127.0.0.1:3080';
 
 // 当前 webview 视图引用，供“刷新”命令使用。
 let activeView = null;
+// 当前 VS Code 窗口是否已经通过启动按钮/重启按钮显式进入 DSH 面板。
+// 新窗口即使检测到其他窗口已启动共享 dsh，打开面板也先显示启动按钮，不自动接入/加载。
+let windowStartApproved = false;
 // 由扩展自己启动的 dsh 子进程；复用已有服务时不记录、不管理。
 let managedChild = null;
 // 防止多个视图实例同时触发启动。
 let ensurePromise = null;
+let ensurePromiseForce = false;
 // 解析出的 dsh 启动方式：{ cmd, prefix, kind }。null 表示尚未解析或都不可用。
 // 优先级：PATH 上的 dsh（npm 全局安装）→ 官网 Windows 桌面版内置 CLI → npx 缓存安装。
 let dshInvocation = null;
 let dshInvocationAt = 0;
 // 编辑器标签页模式：当前打开的 DSH 标签页 panel（未打开时为 null）。
 let activeTab = null;
+// 面板渲染代次：手动停止或新一次渲染会递增，用于丢弃在途渲染的旧结果，避免覆盖已停止页。
+let panelRenderEpoch = 0;
 // 扩展上下文（globalState 持久化会话映射）。
 let gContext = null;
 // dsh 语言模型提供方（模型选择器里的 DSH (DeepSeek Harness)）是否注册成功。
@@ -47,6 +54,31 @@ let dshNoOpenSupported;
 let lastAuthPromptAt = 0;
 // 标签页模式的重载函数（供认证引导完成后重新渲染标签页）。
 let tabReloadFn = null;
+// 自动选区失焦清除回调（由 webview 焦点/窗口失焦消息触发，activate 内赋值）。
+let clearAutoSelectionHandler = null;
+// 模型选择失败的告警去重键（避免每个回合重复输出同一条警告）。
+let dshModelSelectWarnedKey = '';
+
+// ── 多窗口共享 dsh web（计划 B）──
+// 第一个窗口以 detached 方式启动 dsh，把端点/PID/令牌写入用户私有共享状态；
+// 其他窗口读取状态或私有日志复用服务，各窗口仍使用自己的受管认证代理。
+const sharedInstanceId = crypto.randomBytes(8).toString('hex');
+let sharedStateWatch = null;
+let sharedWatchTargetKey = null;
+let sharedSyncTimer = null;
+let sharedStatePoll = null;
+let sharedClientHeartbeat = null;
+let sharedLeaseTarget = null;
+// 本窗口是否真正连接/启动过共享 dsh（仅打开启动引导页不算“使用中”，避免停止确认误报其他窗口）。
+let windowUsingSharedService = false;
+let sharedHealthFailures = 0;
+let sharedHealthChecking = false;
+let sharedHealthTargetKey = null;
+let sharedLocalOperationDepth = 0; // 本窗口启动/重启等流程进行中，暂停共享状态自动重载面板
+const sharedLastReloadToken = new Map(); // targetKey -> token（已渲染到面板的令牌，避免重复重载）
+const sharedStopPageShown = new Set(); // targetKey（本窗口面板已切换到「已停止」引导页，避免重复刷新）
+const sharedLogTokenCache = new Map(); // logPath -> { mtimeMs, size, hit }（避免高频轮询重复同步读大日志）
+const SHARED_HEARTBEAT_TRUST_MS = 30000; // 心跳在 30 秒内且 PID/守护进程/元数据匹配才视为可信
 
 /**
  * 读取配置。
@@ -92,6 +124,31 @@ function getPort() {
   // 强制整数 + 端口范围校验：堵 freePort 的 shell 拼接注入与 startDsh 参数注入。
   const n = Math.floor(Number(cfg().get('dshPanel.port', DEFAULT_PORT)));
   return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : DEFAULT_PORT;
+}
+
+/** 从目标 URL 解析 TCP 端口（http 默认 80，https 默认 443）；无法解析返回 null。 */
+function getTargetPort(raw = getUrl()) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.port) {
+      const n = Number(u.port);
+      return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
+    }
+    return u.protocol === 'https:' ? 443 : 80;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 兜底按端口结束监听进程时使用的端口：仅当目标 URL 端口与 dshPanel.port 一致时返回目标端口。
+ * URL 与自动启动端口不一致时返回 null，避免误杀配置端口上的无关服务。
+ */
+function getFallbackFreePort(raw = getUrl()) {
+  const targetPort = getTargetPort(raw);
+  if (!targetPort || targetPort !== getPort()) return null;
+  return targetPort;
 }
 
 /** 净化用户配置的命令：拒绝 shell 元字符（允许空格，Windows shell 启动前会加引号）。 */
@@ -541,8 +598,490 @@ function checkUrl(url, timeoutMs = 2000) {
   });
 }
 
+/**
+ * 校验目标端口上的服务确实认识当前 DSH 令牌：只有返回 303 + Set-Cookie 才视为 dsh web。
+ * 用于兜底按端口结束进程前确认身份，避免同端口上的其他 HTTP 服务被误杀。
+ * @param {string} rawUrl
+ * @param {string} token
+ * @param {number} [timeoutMs]
+ * @returns {Promise<boolean>}
+ */
+function verifyDshTokenHandshake(rawUrl, token, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    const t = String(token || '');
+    if (!t) { resolve(false); return; }
+    let target;
+    try { target = new URL(rawUrl); } catch { resolve(false); return; }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') { resolve(false); return; }
+    const lib = target.protocol === 'https:' ? https : http;
+    const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    let req;
+    try {
+      req = lib.request({
+        hostname: target.hostname,
+        port,
+        path: '/?token=' + encodeURIComponent(t),
+        method: 'GET',
+        headers: { host: target.host, accept: '*/*', connection: 'close' },
+        timeout: timeoutMs
+      }, (res) => {
+        const ok = res.statusCode === 303 && Array.isArray(res.headers['set-cookie']) && res.headers['set-cookie'].length > 0;
+        res.resume();
+        finish(ok);
+      });
+      req.on('timeout', () => { try { req.destroy(); } catch { /* noop */ } finish(false); });
+      req.on('error', () => finish(false));
+      req.end();
+    } catch {
+      finish(false);
+    }
+    setTimeout(() => { try { if (req) req.destroy(); } catch { /* noop */ } finish(false); }, timeoutMs + 200).unref?.();
+  });
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+// ── 多窗口共享 dsh web：状态同步、窗口租约与监听 ──
+function shareAcrossWindowsEnabled() {
+  return cfg().get('dshPanel.shareAcrossWindows', true) !== false;
+}
+
+/** 共享模式仅用于当前窗口的回环目标（本地 / WSL / 远程宿主均适用），且有扩展上下文时才启用。 */
+function sharedModeActive() {
+  return !!gContext && shareAcrossWindowsEnabled() && isLocalLoopbackTarget();
+}
+
+function sharedPaths(targetUrl = getUrl()) {
+  return sharedService.pathsForTarget(targetUrl);
+}
+
+/** 用户是否已手动停止当前回环目标（跨窗口共享标记，防止后台同步/轮询自动拉起服务）。 */
+function isUserStopped(url = getUrl()) {
+  try {
+    return isLocalLoopbackTarget() && sharedService.isStopped(url);
+  } catch {
+    return false;
+  }
+}
+
+/** 清除手动停止标记；只在点击启动按钮、重启或显式启动（force）时调用，刷新/重开面板不会自动清除。 */
+function clearUserStopped(url = getUrl()) {
+  try {
+    sharedStopPageShown.delete(dshAuthTargetKey(url));
+    if (isLocalLoopbackTarget()) sharedService.clearStopped(url);
+  } catch { /* noop */ }
+}
+
+/** 关闭最后一个 DSH 视图/标签页后，释放窗口租约并重置启动批准状态，下次打开重新显示启动页。 */
+function releaseWindowStateWhenNoPanel() {
+  if (activeTab || activeView) return false;
+  windowStartApproved = false;
+  sharedHealthFailures = 0;
+  sharedHealthTargetKey = null;
+  if (windowUsingSharedService || sharedLeaseTarget) {
+    windowUsingSharedService = false;
+    updateSharedClientLease();
+  }
+  return true;
+}
+
+/** 在途 render/reloadTab 结果失效后调用：视图已全部关闭时释放租约；停止页期间撤销在途启动重新登记的租约。 */
+function clearStaleWindowPanelState(url = getUrl()) {
+  releaseWindowStateWhenNoPanel();
+  if (sharedModeActive() && isUserStopped(url)) {
+    windowStartApproved = false;
+    windowUsingSharedService = false;
+    updateSharedClientLease();
+  }
+}
+
+/**
+ * 把当前窗口的面板/标签页切换到「已停止」引导页（不自动重启服务）。
+ * 返回是否真的更新了界面。
+ */
+function showStoppedInWindow(url, reason) {
+  const key = dshAuthTargetKey(url);
+  // 递增渲染代次，让停止前已发出但尚未完成的 render/reloadTab 结果失效，避免覆盖已停止页。
+  panelRenderEpoch += 1;
+  windowStartApproved = false;
+  windowUsingSharedService = false;
+  updateSharedClientLease();
+  if (dshLaunchTokenTarget === key) {
+    dshLaunchToken = null;
+    dshLaunchTokenTarget = null;
+  }
+  sharedLastReloadToken.set(key, '');
+  sharedStopPageShown.add(key);
+  const stoppedHtml = buildStartHtml(reason, true);
+  let updated = false;
+  if (activeTab) {
+    try {
+      activeTab.webview.html = stoppedHtml;
+      updated = true;
+    } catch { /* noop */ }
+  } else if (activeView) {
+    activeView.description = '已停止';
+    activeView.webview.html = stoppedHtml;
+    updated = true;
+  }
+  return updated;
+}
+
+/**
+ * 其他窗口停止共享 dsh web 时，本窗口从共享停止标记感知并把旧 iframe 换成已停止页，
+ * 避免停留在 DSH 页面里一直显示「重新连接中」。不会自动重启服务。
+ */
+function handleRemoteSharedStop(url = getUrl()) {
+  if (!sharedModeActive() || !isUserStopped(url)) return false;
+  windowStartApproved = false;
+  windowUsingSharedService = false;
+  updateSharedClientLease();
+  const key = dshAuthTargetKey(url);
+  if (sharedStopPageShown.has(key)) return false;
+  if (!activeTab && !activeView) return false;
+  return showStoppedInWindow(url, '其他窗口已停止共享 dsh web。点击下方按钮可重新启动。');
+}
+
+/** 把共享状态/日志里的令牌应用到本窗口（不反向写共享状态，避免循环）。 */
+function applySharedToken(token) {
+  if (!token) return false;
+  const url = getUrl();
+  const key = dshAuthTargetKey(url);
+  if (dshLaunchTokenTarget === key && dshLaunchToken === token) {
+    if (authProxy && dshAuthTargetKey(authProxy.target()) === key && authProxy.token() !== token) {
+      authProxy.onToken(token);
+    }
+    return false;
+  }
+  return learnDshToken(token, url, { persistShared: false });
+}
+
+/** 共享状态里的 PID 是否可信：dsh 与守护进程都存活，且心跳新鲜并与状态元数据一致。 */
+function isSharedStateTrusted(url, state = sharedService.readState(url)) {
+  if (!state || typeof state !== 'object') return false;
+  const pid = Number(state.pid);
+  if (!pid || !sharedService.isProcessAlive(pid)) return false;
+  const supervisorPid = Number(state.supervisorPid);
+  if (!supervisorPid || !sharedService.isProcessAlive(supervisorPid)) return false;
+  try {
+    return sharedService.isHeartbeatMatchingState(url, state, SHARED_HEARTBEAT_TRUST_MS);
+  } catch {
+    return false;
+  }
+}
+
+/** 按 stat 缓存日志令牌解析结果，日志未变化时不重复读取尾部。 */
+function readTokenFromLogCached(filePath) {
+  if (!filePath) return null;
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    sharedLogTokenCache.delete(filePath);
+    return null;
+  }
+  const cached = sharedLogTokenCache.get(filePath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.hit;
+  const hit = sharedService.readTokenFromLog(filePath);
+  sharedLogTokenCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, hit });
+  return hit;
+}
+
+/**
+ * 从共享状态、扩展日志或用户配置的外部日志中同步令牌。
+ * 可信的共享状态有令牌时直接信任它；状态缺失/失效时才用外部日志兜底，且不覆盖已有有效令牌。
+ * @returns {boolean} 当前窗口令牌是否发生变化
+ */
+function syncSharedTokenFromDisk() {
+  if (!sharedModeActive()) return false;
+  const url = getUrl();
+  const key = dshAuthTargetKey(url);
+  if (isUserStopped(url)) {
+    handleRemoteSharedStop(url);
+    return false;
+  }
+  const paths = sharedPaths(url);
+  const state = sharedService.readState(url);
+  const stateTrusted = isSharedStateTrusted(url, state);
+  const candidates = [];
+  if (stateTrusted && state) {
+    if (typeof state.token === 'string' && state.token) {
+      candidates.push({
+        token: state.token,
+        ts: Number(state.tokenUpdatedAt || state.updatedAt || 0),
+        source: 'state'
+      });
+    } else if (state.logPath) {
+      // 共享实例启动中：只看它自己的私有日志，不读 externalLog，避免旧外部令牌污染状态。
+      const hit = readTokenFromLogCached(state.logPath);
+      if (hit && hit.token) candidates.push({ token: hit.token, ts: hit.mtimeMs || 0, source: 'stateLog' });
+    }
+  } else {
+    const externalLog = String(cfg().get('dshPanel.externalLogPath', '') || '').trim();
+    if (externalLog) {
+      const hit = readTokenFromLogCached(externalLog);
+      if (hit && hit.token) candidates.push({ token: hit.token, ts: hit.mtimeMs || 0, source: 'externalLog' });
+    }
+    if (state && state.logPath) {
+      const hit = readTokenFromLogCached(state.logPath);
+      if (hit && hit.token) candidates.push({ token: hit.token, ts: hit.mtimeMs || 0, source: 'stateLog' });
+    } else {
+      const hit = readTokenFromLogCached(paths.logPath);
+      if (hit && hit.token) candidates.push({ token: hit.token, ts: hit.mtimeMs || 0, source: 'defaultLog' });
+    }
+    // 状态失效时，旧 state.token 只在所有日志都读不到时兜底，不写回共享状态。
+    if (!candidates.length && state && typeof state.token === 'string' && state.token) {
+      candidates.push({
+        token: state.token,
+        ts: Number(state.tokenUpdatedAt || state.updatedAt || 0),
+        source: 'state'
+      });
+    }
+  }
+  if (!candidates.length) return false;
+  candidates.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const best = candidates[0];
+  if (dshLaunchTokenTarget === key && dshLaunchToken === best.token) {
+    if (authProxy && dshAuthTargetKey(authProxy.target()) === key && authProxy.token() !== best.token) {
+      authProxy.onToken(best.token);
+    }
+    return false;
+  }
+  // 外部日志发现的令牌写回共享状态，方便其他窗口（即使没配 externalLogPath）复用。
+  const persistShared = best.source === 'externalLog' || best.source === 'defaultLog';
+  return learnDshToken(best.token, url, { persistShared });
+}
+
+function closeSharedStateWatch() {
+  if (sharedStateWatch) {
+    try { sharedStateWatch.close(); } catch { /* noop */ }
+  }
+  sharedStateWatch = null;
+  sharedWatchTargetKey = null;
+}
+
+/** 标记当前面板已按当前共享令牌完成一次渲染（避免轮询/监听反复触发重载）。 */
+function noteSharedPanelRendered(url = getUrl()) {
+  if (!sharedModeActive()) return;
+  sharedLastReloadToken.set(dshAuthTargetKey(url), dshLaunchToken || '');
+}
+
+function beginSharedLocalOperation() {
+  sharedLocalOperationDepth += 1;
+}
+
+function endSharedLocalOperation() {
+  if (sharedLocalOperationDepth > 0) sharedLocalOperationDepth -= 1;
+}
+
+async function runSharedLocalOperation(fn) {
+  beginSharedLocalOperation();
+  try {
+    return await fn();
+  } finally {
+    endSharedLocalOperation();
+  }
+}
+
+/** 共享面板自动重载是否应暂停：本窗口启动/重启流程进行中，或其他窗口持有共享锁。 */
+function isSharedPanelReloadBlocked() {
+  if (sharedLocalOperationDepth > 0) return true;
+  try {
+    return sharedModeActive() && sharedService.isLockActive(sharedPaths(getUrl()).lockPath);
+  } catch {
+    return false;
+  }
+}
+
+/** 共享令牌变化（或旧页面仍用旧令牌）时，等代理换好 Cookie 后重载当前面板。 */
+function reloadSharedPanelIfNeeded() {
+  if (!authProxy) return;
+  const url = getUrl();
+  const key = dshAuthTargetKey(url);
+  if (isUserStopped(url)) return;
+  // 启动/重启/停止流程进行中（本窗口或共享锁持有者）令牌可能刚清空或切换，提前重载会把
+  // 加载页覆盖成「未启动/已停止」引导页；等流程结束后由调用方渲染，其他窗口由轮询补做。
+  if (isSharedPanelReloadBlocked()) return;
+  const current = dshLaunchToken || '';
+  if (!current) return;
+  // 本窗口尚未完成过面板渲染时不主动重载；首次打开面板会走正常渲染。
+  if (!sharedLastReloadToken.has(key) || sharedLastReloadToken.get(key) === current) return;
+  authProxy.waitAuthed(2500).then(() => {
+    if (!authProxy || isSharedPanelReloadBlocked()) return;
+    const key2 = dshAuthTargetKey(getUrl());
+    const tok = dshLaunchToken || '';
+    if (!tok || sharedLastReloadToken.get(key2) === tok) return;
+    sharedLastReloadToken.set(key2, tok);
+    if (activeTab && tabReloadFn) tabReloadFn();
+    else if (activeView) render(activeView);
+  }).catch(() => {});
+}
+
+/**
+ * 已连接窗口的共享服务健康检查：区分「其他窗口正在重启/停止（锁活跃）」与
+ * 「服务异常退出（崩溃/被外部结束）」。连续多次探测失败后回到启动引导页，
+ * 避免面板永久停在 iframe 的「重新连接中」。
+ */
+async function checkSharedServiceHealth() {
+  if (!sharedModeActive() || !windowStartApproved) {
+    sharedHealthFailures = 0;
+    return;
+  }
+  const url = getUrl();
+  const key = dshAuthTargetKey(url);
+  if (sharedHealthTargetKey !== key) {
+    sharedHealthTargetKey = key;
+    sharedHealthFailures = 0;
+  }
+  if (sharedHealthChecking) return;
+  let lockActive = false;
+  try {
+    lockActive = sharedService.isLockActive(sharedPaths(url).lockPath);
+  } catch { /* 读取锁失败时按无锁处理 */ }
+  if (lockActive) {
+    sharedHealthFailures = 0;
+    return;
+  }
+  sharedHealthChecking = true;
+  try {
+    if (!windowStartApproved || getUrl() !== url) {
+      sharedHealthFailures = 0;
+      return;
+    }
+    if (await checkUrl(url)) {
+      sharedHealthFailures = 0;
+      return;
+    }
+    if (!windowStartApproved || getUrl() !== url) {
+      sharedHealthFailures = 0;
+      return;
+    }
+    sharedHealthFailures += 1;
+    if (sharedHealthFailures < 3) return;
+    sharedHealthFailures = 0;
+    windowStartApproved = false;
+    windowUsingSharedService = false;
+    updateSharedClientLease();
+    if (isUserStopped(url)) {
+      handleRemoteSharedStop(url);
+      return;
+    }
+    if (activeTab && tabReloadFn) await tabReloadFn();
+    else if (activeView) await render(activeView);
+  } finally {
+    sharedHealthChecking = false;
+  }
+}
+
+function scheduleSharedStateSync() {
+  if (sharedSyncTimer) return;
+  sharedSyncTimer = setTimeout(() => {
+    sharedSyncTimer = null;
+    if (!sharedModeActive()) return;
+    if (sharedLocalOperationDepth > 0) return;
+    if (isUserStopped(getUrl())) {
+      handleRemoteSharedStop(getUrl());
+      return;
+    }
+    syncSharedTokenFromDisk();
+    // 即使令牌已被 ensureAuthProxy 等其他路径同步过，只要当前面板渲染用的还是旧令牌，
+    // 也需要重载一次；否则窗口 2 会停留在旧页面上（表现为刷新/重开窗口才恢复）。
+    reloadSharedPanelIfNeeded();
+    checkSharedServiceHealth().catch(() => {});
+  }, 250);
+  if (sharedSyncTimer.unref) sharedSyncTimer.unref();
+}
+
+function setupSharedStateWatch() {
+  if (!sharedModeActive()) return;
+  const targetKey = dshAuthTargetKey(getUrl());
+  if (sharedStateWatch && sharedWatchTargetKey === targetKey) return;
+  closeSharedStateWatch();
+  const paths = sharedPaths();
+  try {
+    sharedService.ensureDir(paths.dir);
+    const stateBase = path.basename(paths.statePath);
+    const logBase = path.basename(paths.logPath);
+    const stoppedBase = path.basename(paths.stoppedPath);
+    const watcher = fs.watch(paths.dir, (_event, filename) => {
+      const name = filename ? String(filename) : '';
+      if (name && !name.startsWith(stateBase) && !name.startsWith(logBase) && !name.startsWith(stoppedBase)) return;
+      scheduleSharedStateSync();
+    });
+    watcher.on('error', () => {
+      if (sharedStateWatch === watcher) closeSharedStateWatch();
+    });
+    if (watcher.unref) watcher.unref();
+    sharedStateWatch = watcher;
+    sharedWatchTargetKey = targetKey;
+  } catch (e) {
+    console.warn('[DeepSeek Harness] 监听共享状态目录失败：' + ((e && e.message) || e));
+  }
+}
+
+function updateSharedClientLease() {
+  if (!sharedModeActive() || !windowUsingSharedService) {
+    if (sharedLeaseTarget) {
+      try { sharedService.removeClientLease(sharedLeaseTarget, sharedInstanceId); } catch { /* noop */ }
+      sharedLeaseTarget = null;
+    }
+    if (!sharedModeActive()) windowUsingSharedService = false;
+    return;
+  }
+  const target = getUrl();
+  if (sharedLeaseTarget && sharedService.canonicalTarget(sharedLeaseTarget) !== sharedService.canonicalTarget(target)) {
+    try { sharedService.removeClientLease(sharedLeaseTarget, sharedInstanceId); } catch { /* noop */ }
+    sharedLeaseTarget = null;
+  }
+  try {
+    sharedService.writeClientLease(target, sharedInstanceId, { workspace: getWorkspaceDir() });
+    sharedLeaseTarget = target;
+  } catch (e) {
+    console.warn('[DeepSeek Harness] 写入共享窗口租约失败：' + ((e && e.message) || e));
+  }
+}
+
+function startSharedClientHeartbeat() {
+  updateSharedClientLease();
+  // 轮询兜底：某些文件系统/Windows 原子重命名下 fs.watch 可能漏事件，
+  // 定时检查共享状态与日志，确保其他窗口重启后令牌能及时同步并触发面板重载。
+  if (!sharedStatePoll) {
+    sharedStatePoll = setInterval(() => {
+      if (sharedModeActive()) scheduleSharedStateSync();
+    }, 1500);
+    if (sharedStatePoll.unref) sharedStatePoll.unref();
+  }
+  if (sharedClientHeartbeat) return;
+  sharedClientHeartbeat = setInterval(updateSharedClientLease, 15000);
+  if (sharedClientHeartbeat.unref) sharedClientHeartbeat.unref();
+}
+
+/** 窗口运行时按需启动共享监听与租约心跳（配置/目标切换后也会重算）。 */
+function ensureSharedWindowRuntime() {
+  if (!sharedModeActive()) {
+    closeSharedStateWatch();
+    if (sharedStatePoll) {
+      clearInterval(sharedStatePoll);
+      sharedStatePoll = null;
+    }
+    updateSharedClientLease();
+    return;
+  }
+  setupSharedStateWatch();
+  startSharedClientHeartbeat();
+}
+
+function countOtherSharedClients() {
+  if (!sharedModeActive()) return 0;
+  try {
+    return sharedService.listActiveClients(getUrl()).filter((c) => c.instanceId !== sharedInstanceId).length;
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -806,7 +1345,31 @@ function setDshAuthCapable(value) {
   }
 }
 
-function learnDshToken(tokenOrUrl, url = getUrl()) {
+/** 把当前令牌写回共享状态，供其他 VS Code 窗口直接复用。 */
+function persistSharedToken(url, token) {
+  if (!sharedModeActive()) return;
+  if (isUserStopped(url)) return;
+  if (sharedService.canonicalTarget(url) !== sharedService.canonicalTarget(getUrl())) return;
+  const paths = sharedPaths(url);
+  // 在共享状态写锁内基于最新状态判断 PID 是否可信，避免锁外快照把守护进程刚写入的 PID 覆盖成 null。
+  sharedService.writeState(url, (prevState) => {
+    const prev = prevState && typeof prevState === 'object' ? prevState : {};
+    const prevTrusted = isSharedStateTrusted(url, prev);
+    return {
+      host: prev.host || getHost(),
+      port: prev.port || getPort(),
+      // 只保留经过心跳/PID 校验的旧状态 PID，避免把重启残留的 PID 写回新状态。
+      pid: prevTrusted ? (prev.pid || null) : null,
+      supervisorPid: prevTrusted ? (prev.supervisorPid || null) : null,
+      ownerPid: prevTrusted ? (prev.ownerPid || null) : null,
+      logPath: prev.logPath || paths.logPath,
+      token,
+      tokenUpdatedAt: Date.now()
+    };
+  });
+}
+
+function learnDshToken(tokenOrUrl, url = getUrl(), options = {}) {
   const token = extractTokenParam(tokenOrUrl);
   if (!token) return false;
   const target = dshAuthTargetKey(url);
@@ -823,6 +1386,13 @@ function learnDshToken(tokenOrUrl, url = getUrl()) {
     }).then(() => {}, () => {});
   }
   if (authProxy && dshAuthTargetKey(authProxy.target()) === target) authProxy.onToken(token);
+  if (!options || options.persistShared !== false) {
+    try {
+      persistSharedToken(url, token);
+    } catch (e) {
+      console.warn('[DeepSeek Harness] 写入共享令牌失败：' + ((e && e.message) || e));
+    }
+  }
   return true;
 }
 
@@ -850,6 +1420,8 @@ async function ensureAuthProxy() {
     return null;
   }
   const remote = needsPortForwarding();
+  // 多窗口共享：优先把其他窗口刚写入的令牌同步到本窗口代理（包括已存在的代理）。
+  if (sharedModeActive()) syncSharedTokenFromDisk();
   if (authProxy) {
     if (authProxy.target() !== getUrl() || authProxy.remoteMode() !== remote) {
       // 目标/远程模式被改配置：旧 Cookie/令牌/来源白名单对新实例无效，整组重建。
@@ -931,6 +1503,8 @@ function createAuthProxy(targetUrl, options) {
   return new Promise((resolve, reject) => {
     const target = new URL(targetUrl);
     const targetPort = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+    // 上游按目标协议选择模块：https 回环目标不能被明文 http.request 打过去。
+    const upstreamTransport = target.protocol === 'https:' ? https : http;
     const remoteMode = !!(options && options.remote);
     // 扩展自身访问代理的共享密钥（远程模式下无密钥只能靠客户端 authority 白名单）。
     const proxyKey = crypto.randomBytes(24).toString('base64url');
@@ -964,7 +1538,7 @@ function createAuthProxy(targetUrl, options) {
       const inFlight = exchanges.get(key);
       if (inFlight && inFlight.token === exchangeToken) return inFlight.promise;
       const p = new Promise((done) => {
-        const req = http.request({
+        const req = upstreamTransport.request({
           hostname: target.hostname,
           port: targetPort,
           path: '/?token=' + encodeURIComponent(exchangeToken),
@@ -1008,7 +1582,7 @@ function createAuthProxy(targetUrl, options) {
     function probeIndexStatus(timeoutMs = 4000) {
       return new Promise((done) => {
         try {
-          const req = http.request({
+          const req = upstreamTransport.request({
             hostname: target.hostname,
             port: targetPort,
             path: '/',
@@ -1082,16 +1656,35 @@ function createAuthProxy(targetUrl, options) {
       return headers;
     }
 
+    /** 请求体只读一次并缓存，401 重换 Cookie 后可重放，避免第二次转发空 body。 */
+    function readRequestBody(req) {
+      if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return Promise.resolve(null);
+      return new Promise((done, fail) => {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => done(Buffer.concat(chunks)));
+        req.on('error', fail);
+        req.on('aborted', () => fail(new Error('client aborted')));
+      });
+    }
+
     /** 普通 HTTP 转发（含 401 自动重换重试一次）。 */
     async function forward(req, res) {
       const authority = normAuthority(req.headers.host) || `127.0.0.1:${port}`;
       const embed = embedNavigation(req);
+      let body;
+      try {
+        body = await readRequestBody(req);
+      } catch {
+        try { res.destroy(); } catch { /* noop */ }
+        return 0;
+      }
       let cookie = cookies.get(authority) || null;
       if (!cookie && token) cookie = await exchangeFor(authority);
-      let status = await attempt(cookie);
+      let status = await attempt(cookie, body);
       if (status === 401 && token) {
         const fresh = await exchangeFor(authority);
-        if (fresh && fresh !== cookie) status = await attempt(fresh);
+        if (fresh && fresh !== cookie) status = await attempt(fresh, body);
       }
       // 上游 401 在第一次转发时被截获以重试；最终仍失败必须结束响应，否则面板一直空白。
       if (status === 401 && !res.headersSent) {
@@ -1100,18 +1693,20 @@ function createAuthProxy(targetUrl, options) {
       }
       return status;
 
-      function attempt(cookieValue) {
+      function attempt(cookieValue, body) {
         return new Promise((done) => {
           let settled = false;
           const finish = (v) => { if (!settled) { settled = true; done(v); } };
           let upstream;
           try {
-            upstream = http.request({
+            const headers = buildForwardHeaders(req, authority, cookieValue, embed.allowed);
+            if (body !== null) headers['content-length'] = String(body.length);
+            upstream = upstreamTransport.request({
               hostname: target.hostname,
               port: targetPort,
               path: embed.path,
               method: req.method,
-              headers: buildForwardHeaders(req, authority, cookieValue, embed.allowed)
+              headers
             }, (ures) => {
               if (ures.statusCode === 401) {
                 // 只淘汰刚被拒绝的 Cookie，不覆盖并发请求刚换发的新 Cookie。
@@ -1156,7 +1751,8 @@ function createAuthProxy(targetUrl, options) {
             finish(0);
           });
           req.on('error', () => { try { upstream.destroy(); } catch { /* noop */ } });
-          req.pipe(upstream);
+          if (body !== null) upstream.end(body);
+          else upstream.end();
         });
       }
     }
@@ -1177,7 +1773,7 @@ function createAuthProxy(targetUrl, options) {
       const headers = { ...req.headers };
       headers.host = authority;
       if (cookie) headers.cookie = cookie;
-      const upstream = http.request({
+      const upstream = upstreamTransport.request({
         hostname: target.hostname,
         port: targetPort,
         path,
@@ -1294,7 +1890,13 @@ function createAuthProxy(targetUrl, options) {
           }
         },
         onToken: (t, fallback) => {
+          const changed = t !== token;
           token = t;
+          if (changed) {
+            // 换令牌后旧 Cookie 已属于旧实例，清掉避免误判「已认证」或沿用失效 Cookie。
+            cookies.clear();
+            exchanges.clear();
+          }
           preAuth().then((authenticated) => {
             // 配置里可能残留重启前的链接。只在本次换发失败且尚无更新令牌时试缓存。
             if (!authenticated && token === t && fallback && fallback !== t) {
@@ -1430,14 +2032,16 @@ function maybeGuideAuth(isTab) {
   const now = Date.now();
   if (now - lastAuthPromptAt < 3 * 60 * 1000) return;
   lastAuthPromptAt = now;
-  const hasProxy = !!authProxy; // 无代理 = 真远程/非回环：给浏览器认证出路
+  const hasProxy = !!authProxy; // 无代理 = 真远程/非回环/远程已关闭代理：给浏览器认证出路
   const restartAction = '重启并接管 dsh web…';
+  const pasteAction = '粘贴认证链接';
+  // 无代理时粘贴令牌无法换取面板 Cookie，只会重渲染再次 401 形成弹窗循环，故不提供该选项。
   const actions = hasProxy
-    ? ['粘贴认证链接', restartAction]
-    : ['在浏览器中打开（携带令牌）', '粘贴认证链接'];
+    ? [pasteAction, restartAction]
+    : ['在浏览器中打开（携带令牌）'];
   const message = hasProxy
     ? '新版 dsh web 启用了浏览器认证，当前实例不是由本窗口启动，无法静默认证。'
-    : '新版 dsh web 需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。';
+    : '新版 dsh web 需要浏览器认证，当前 Remote/非回环场景无法在面板内自动代理认证。如目标为远程主机回环地址，可启用 dshPanel.remoteAuthProxy 后重试。';
   vscode.window.showWarningMessage(message, ...actions).then(async (choice) => {
     if (!choice) return;
     if (choice === restartAction) {
@@ -1466,7 +2070,7 @@ function maybeGuideAuth(isTab) {
       await vscode.commands.executeCommand('dshPanel.openInBrowser');
       lastAuthPromptAt = 0;
       // 浏览器完成认证后，用户可手动刷新面板查看（真远程面板仍无法带 Cookie）。
-    } else if (choice === '粘贴认证链接') {
+    } else if (choice === pasteAction && hasProxy) {
       const input = await vscode.window.showInputBox({
         prompt: '粘贴 dsh web 启动时打印的认证链接（形如 http://127.0.0.1:3080/?token=…，整行粘贴即可）',
         ignoreFocusOut: true
@@ -1533,9 +2137,10 @@ async function resolveBrowserUrl() {
  * 启动 dsh web 进程。Windows 通过 shell 执行以命中 dsh.cmd shim。
  * 兼容新旧版本：--no-open 先经 `dsh web --help` 探测，老版本不支持时不传，
  * 避免未知参数导致启动失败。
+ * @param {{ disableNoOpen?: boolean }} [options]
  * @returns {Promise<import('child_process').ChildProcess>}
  */
-async function startDsh() {
+async function startDsh(options) {
   // 使用 ensureDshInstalled 解析出的启动方式（PATH 上的 dsh / 官网桌面版内置 CLI / npx）。
   // 兜底回退到配置的命令，避免异常时序下拿到空值。
   const inv = dshInvocation || { cmd: getDshCommand(), prefix: [] };
@@ -1555,7 +2160,7 @@ async function startDsh() {
   // dsh 0.1.2-rc 起的 web 浏览器认证由扩展自动完成（受管认证代理），
   // 默认不再弹系统浏览器；需要保留旧行为时打开 dshPanel.openSystemBrowser。
   // 老版本 dsh 不识别 --no-open：探测支持才传，探测失败按支持处理（仍有回退）。
-  if (!cfg().get('dshPanel.openSystemBrowser', false) && (dshNoOpenBroken !== true)) {
+  if (!(options && options.disableNoOpen) && !cfg().get('dshPanel.openSystemBrowser', false) && (dshNoOpenBroken !== true)) {
     if (await dshWebSupportsNoOpen(inv)) {
       args.push('--no-open');
     }
@@ -1565,14 +2170,60 @@ async function startDsh() {
   //   b) 多 token 命令行前缀（如 "node C:\x\dsh.js"）→ 原样透传由 shell 分词（≤0.8.33 行为）。
   const cmdText = shellCommandText(inv.cmd);
   const startupUrl = getUrl();
-  const child = spawn(cmdText, args, {
-    cwd: getWorkspaceDir(),
-    shell: process.platform === 'win32',
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  managedChild = child;
-  attachDshOutputReader(child, startupUrl);
+  const startupHost = getHost();
+  const startupPort = getPort();
+  const useShared = sharedModeActive();
+  let sharedPathsForSpawn = null;
+  let child;
+
+  if (useShared) {
+    // 多窗口共享（计划 B）：交给 detached Node 守护进程启动 dsh 并写私有日志。
+    // 不直接用 shell:true + detached + fd：Windows 上经 cmd.exe 时 fd 不会传给
+    // 真正的 node 子进程，导致日志/令牌丢失。守护进程独立于 VS Code 窗口存活。
+    sharedPathsForSpawn = sharedPaths(startupUrl);
+    sharedService.ensureDir(sharedPathsForSpawn.dir);
+    // 先同步清空旧日志：守护进程是在 spawn 后才以 'w' 截断，而扩展会立即从 pos=0 开始读日志；
+    // 不清空会把上次启动广播误判为本次完全就绪，并学到旧令牌。
+    try {
+      fs.writeFileSync(sharedPathsForSpawn.logPath, '', { encoding: 'utf8', mode: 0o600 });
+    } catch { /* 打开失败时由守护进程兜底创建 */ }
+    const launcherPath = path.join(__dirname, 'shared-launcher.js');
+    const spec = {
+      target: startupUrl,
+      shareDir: sharedPathsForSpawn.dir,
+      host: startupHost,
+      port: startupPort,
+      logPath: sharedPathsForSpawn.logPath,
+      cmdText,
+      args,
+      cwd: getWorkspaceDir(),
+      shell: process.platform === 'win32',
+      ownerPid: process.pid
+    };
+    child = spawn(process.execPath, [launcherPath], {
+      cwd: getWorkspaceDir(),
+      env: Object.assign({}, process.env, {
+        // 桌面版 VS Code 的 process.execPath 是 Electron 可执行文件；作为 Node 运行守护进程。
+        ELECTRON_RUN_AS_NODE: '1',
+        DSH_SHARED_LAUNCH_SPEC: Buffer.from(JSON.stringify(spec), 'utf8').toString('base64')
+      }),
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore'
+    });
+    if (child.unref) child.unref();
+    managedChild = child;
+    attachSharedDshLogReader(child, startupUrl, sharedPathsForSpawn, startupHost, startupPort);
+  } else {
+    child = spawn(cmdText, args, {
+      cwd: getWorkspaceDir(),
+      shell: process.platform === 'win32',
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    managedChild = child;
+    attachDshOutputReader(child, startupUrl);
+  }
 
   child.on('error', (err) => {
     if (activeView) {
@@ -1583,6 +2234,9 @@ async function startDsh() {
   child.on('exit', (code) => {
     if (managedChild === child) {
       managedChild = null;
+    }
+    if (sharedPathsForSpawn) {
+      try { sharedService.removeStateIfPid(startupUrl, child.pid); } catch { /* noop */ }
     }
   });
 
@@ -1654,6 +2308,87 @@ function attachDshOutputReader(child, startupUrl) {
 }
 
 /**
+ * 共享模式下从私有日志读取 dsh web 输出（替代 stdout pipe）：
+ * - 新进程启动前日志已截断，从头按字节增量读取；
+ * - 捕获 `dsh web: ...?token=...` 后学习令牌并写回共享状态；
+ * - 子进程退出时再做一次尾读，随后停止轮询。
+ * @param {import('child_process').ChildProcess} child
+ * @param {string} startupUrl
+ * @param {{logPath: string}} paths
+ * @param {string} startupHost
+ * @param {number} startupPort
+ */
+function attachSharedDshLogReader(child, startupUrl, paths, startupHost, startupPort) {
+  let pos = 0;
+  let buf = '';
+  let stopped = false;
+
+  const handleLine = (line) => {
+    const m = line.match(/dsh web:\s*(\S+)/);
+    if (m) {
+      dshBootAnnouncedAt = Date.now();
+      const token = extractTokenParam(m[1]);
+      if (token) {
+        // 守护进程会把 PID/令牌写入共享状态；这里只学习令牌（persistSharedToken 会保留
+        // 共享状态里守护进程写入的真实 dsh PID，不会用本窗口的 helper PID 覆盖）。
+        learnDshToken(m[1], startupUrl);
+      } else if (dshAuthCapable !== true) {
+        setDshAuthCapable(false);
+      }
+    }
+    if (line.indexOf('opening the default browser') >= 0) {
+      console.warn('[DeepSeek Harness] dsh 自行打开了系统浏览器（--no-open 未生效）。' +
+        '新版 dsh 由扩展自动抑制弹页；若仍弹页请检查 dshPanel.openSystemBrowser 与 dsh 配置。');
+    }
+  };
+
+  const drain = () => {
+    if (stopped) return;
+    let fd;
+    try {
+      let st;
+      try { st = fs.statSync(paths.logPath); } catch { return; }
+      // 日志被截断（新实例启动/外部轮转）时从头重新读取，避免 pos 停在旧长度漏掉新广播。
+      if (st.size < pos) {
+        pos = 0;
+        buf = '';
+      }
+      if (st.size <= pos) return;
+      const len = Math.min(st.size - pos, 256 * 1024);
+      const chunk = Buffer.alloc(len);
+      fd = fs.openSync(paths.logPath, 'r');
+      fs.readSync(fd, chunk, 0, len, pos);
+      pos += len;
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        handleLine(line);
+      }
+      if (buf.length > 64 * 1024) buf = '';
+    } catch { /* 日志被轮转或暂不可读时下次重试 */ }
+    finally {
+      if (fd !== undefined) {
+        try { fs.closeSync(fd); } catch { /* noop */ }
+      }
+    }
+  };
+
+  const timer = setInterval(drain, 120);
+  if (timer.unref) timer.unref();
+  child.on('exit', () => {
+    drain();
+    setTimeout(() => {
+      drain();
+      stopped = true;
+      clearInterval(timer);
+    }, 350).unref?.();
+  });
+  drain();
+}
+
+/**
  * 杀掉进程树。Windows 上 spawn 走 shell 时，child.kill() 只能杀 cmd.exe，
  * 需要 taskkill /t 才能连同真正的 node 进程一起结束。
  */
@@ -1674,23 +2409,93 @@ function killTree(child) {
 }
 
 /**
- * 确保 DSH 正在运行：检测 ->（未运行时）启动 -> 轮询等待就绪。
- * 返回是否成功就绪。
+ * 共享模式下确保 dsh web 运行：跨窗口锁内二次探测，已有实例直接复用，
+ * 没有实例时由当前窗口启动 detached 服务并写入共享状态。
+ * 锁内重新检查/清理停止标记，避免与另一窗口的停止流程并发时留下陈旧停止标记。
+ * @param {string} url
+ * @param {{force?: boolean}} [options]
  * @returns {Promise<boolean>}
  */
-async function ensureRunning() {
-  const url = getUrl();
-  const autoStart = cfg().get('dshPanel.autoStart', true);
-
-  if (await checkUrl(url)) {
-    return true; // 已有服务，直接复用
-  }
-
-  if (!autoStart) {
+async function ensureSharedRunning(url, options) {
+  const force = !!(options && options.force);
+  const paths = sharedPaths(url);
+  try { sharedService.ensureDir(paths.dir); } catch { /* 目录失败时后续读取自然降级 */ }
+  const lock = await sharedService.acquireLock(paths.lockPath, {
+    timeoutMs: 95000,
+    staleMs: 60000,
+    pollMs: 200
+  });
+  if (!lock) {
+    // 等待期间另一窗口可能已经启动完成，直接再探一次端口。
+    if (await checkUrl(url)) {
+      syncSharedTokenFromDisk();
+      return true;
+    }
     return false;
   }
+  try {
+    if (force) {
+      // 显式启动：在锁内清理停止期间写入的标记（在锁外清理会被并发停止覆盖）。
+      clearUserStopped(url);
+    } else if (isUserStopped(url)) {
+      return false;
+    }
+    if (await checkUrl(url)) {
+      syncSharedTokenFromDisk();
+      return true;
+    }
+    const ok = await startDshAndWaitReady(url);
+    if (ok) syncSharedTokenFromDisk();
+    return ok;
+  } finally {
+    lock.release();
+  }
+}
 
-  return startDshAndWaitReady(url);
+/**
+ * 确保 DSH 正在运行：检测 ->（按需）启动 -> 轮询等待就绪。
+ * 默认只复用已运行实例，不自动启动（打开面板时显示启动按钮）；显式启动传 force，
+ * 模型桥接等非面板入口只有在 dshPanel.autoStart=true 时才允许自动启动。
+ * @param {{force?: boolean, allowAutoStart?: boolean}} [options]
+ * @returns {Promise<boolean>}
+ */
+async function ensureRunning(options) {
+  const url = getUrl();
+  const force = !!(options && options.force);
+  const allowAutoStart = !!(options && options.allowAutoStart);
+
+  ensureSharedWindowRuntime();
+  const shared = sharedModeActive();
+  if (force) {
+    // 显式启动先清理当前可见的停止标记；共享模式下进入共享锁后会再清理一次，处理等待期间的并发停止。
+    clearUserStopped(url);
+  }
+  let ok = false;
+  if (shared && force) {
+    // 显式启动与共享停止/启动共用同一把锁，避免端口仍在线时绕过在途停止流程。
+    ok = await ensureSharedRunning(url, { force: true });
+  } else if (await checkUrl(url)) {
+    if (shared) syncSharedTokenFromDisk();
+    ok = true; // 已有服务，直接复用
+  } else {
+    if (!force) {
+      if (isUserStopped(url)) return false;
+      if (!allowAutoStart) return false;
+      if (!cfg().get('dshPanel.autoStart', false)) return false;
+    }
+
+    if (shared) {
+      ok = await ensureSharedRunning(url, { force });
+    } else {
+      ok = await startDshAndWaitReady(url);
+    }
+  }
+  if (ok && shared) {
+    // 真正连上服务（复用或启动成功）后才登记窗口租约；只打开启动引导页不算“使用中”。
+    windowUsingSharedService = true;
+    updateSharedClientLease();
+  }
+  return ok;
 }
 
 /**
@@ -1711,24 +2516,58 @@ async function startDshAndWaitReady(url) {
   return await waitDshFullBoot(announceBefore);
 }
 
-/** 端口可达即返回（401 也算）；含「探测漏判 --no-open」时的一次去参重试。 */
-async function startDshAndAwaitPort(url) {
-  startDsh().catch(() => {});
+/** 等待端口可达（401 也算）；子进程已退出时提前结束等待。 */
+async function waitDshPortReachable(url, child) {
+  let exited = !!(child && child.exitCode !== null);
+  if (child && typeof child.once === 'function' && !exited) {
+    child.once('exit', () => { exited = true; });
+  }
   for (let i = 0; i < 60; i++) {
     await sleep(500);
-    if (await checkUrl(url)) {
-      return true;
-    }
+    if (await checkUrl(url)) return true;
+    if (exited) break;
   }
+  return false;
+}
+
+/** 启动失败重试前，结束上一次仍存活的子进程并等待退出，避免遗留双进程/共享状态竞争。 */
+async function stopStaleManagedChild() {
+  const child = managedChild;
+  if (!child) return;
+  const pid = child.pid;
+  if (managedChild === child) managedChild = null;
+  killTree(child);
+  if (!pid) return;
+  for (let i = 0; i < 50 && sharedService.isProcessAlive(pid); i++) {
+    await sleep(100);
+  }
+}
+
+/** 端口可达即返回（401 也算）；含「探测漏判 --no-open」时的一次去参重试。 */
+async function startDshAndAwaitPort(url) {
+  let firstChild = null;
+  try {
+    firstChild = await startDsh();
+  } catch (e) {
+    console.warn('[DeepSeek Harness] 首次启动 dsh 失败：', e && e.message ? e.message : e);
+  }
+  if (await waitDshPortReachable(url, firstChild)) {
+    return true;
+  }
+  // 上一次启动可能仍存活但未监听（卡顿/参数不兼容），必须先结束再重试。
+  await stopStaleManagedChild();
   if (!dshNoOpenBroken && !cfg().get('dshPanel.openSystemBrowser', false)) {
     // 兜底：探测误判（如 --help 输出异常）导致带参启动失败，去掉参数重试一次。
-    startDsh().catch(() => {});
-    for (let i = 0; i < 60; i++) {
-      await sleep(500);
-      if (await checkUrl(url)) {
-        return true;
-      }
+    let secondChild = null;
+    try {
+      secondChild = await startDsh({ disableNoOpen: true });
+    } catch (e) {
+      console.warn('[DeepSeek Harness] 回退启动 dsh 失败：', e && e.message ? e.message : e);
     }
+    if (await waitDshPortReachable(url, secondChild)) {
+      return true;
+    }
+    await stopStaleManagedChild();
   }
   return false;
 }
@@ -1770,14 +2609,41 @@ async function waitDshFullBoot(announceBefore) {
 
 /**
  * 并发去重：确保无论有多少视图同时 resolve，都只跑一次启动流程。
+ * @param {{force?: boolean, allowAutoStart?: boolean}} [options]
  */
-function ensureRunningOnce() {
-  if (!ensurePromise) {
-    ensurePromise = ensureRunning().finally(() => {
-      ensurePromise = null;
-    });
+function ensureRunningOnce(options) {
+  const force = !!(options && options.force);
+  // 显式 force 启动不能被在途的非 force 检查/自动启动 Promise 复用，否则首次点击可能直接失败；
+  // 但也不能并行再跑一次启动流程，改为挂载到同一串行链末尾，等前一个流程结束后再执行。
+  if (ensurePromise) {
+    if (!force || ensurePromiseForce) {
+      return ensurePromise;
+    }
+    const prev = ensurePromise;
+    let p;
+    p = prev.catch(() => {}).then(() => ensureRunning(options));
+    ensurePromise = p;
+    ensurePromiseForce = true;
+    const clear = () => {
+      if (ensurePromise === p) {
+        ensurePromise = null;
+        ensurePromiseForce = false;
+      }
+    };
+    p.then(clear, clear);
+    return p;
   }
-  return ensurePromise;
+  const p = ensureRunning(options);
+  ensurePromise = p;
+  ensurePromiseForce = force;
+  const clear = () => {
+    if (ensurePromise === p) {
+      ensurePromise = null;
+      ensurePromiseForce = false;
+    }
+  };
+  p.then(clear, clear);
+  return p;
 }
 
 /**
@@ -1821,21 +2687,131 @@ function freePort(port) {
   });
 }
 
+/** 按 PID 结束进程树（共享服务由其他窗口启动时使用）。 */
+function killPidTree(pid) {
+  return new Promise((resolve) => {
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 0) { resolve(); return; }
+    if (process.platform === 'win32') {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      try {
+        const k = spawn('taskkill', ['/pid', String(n), '/t', '/f'], { stdio: 'ignore', windowsHide: true });
+        k.on('exit', finish);
+        k.on('error', finish);
+        setTimeout(finish, 3000).unref?.();
+      } catch { finish(); }
+    } else {
+      try { process.kill(-n, 'SIGTERM'); } catch {
+        try { process.kill(n, 'SIGTERM'); } catch { /* noop */ }
+      }
+      resolve();
+    }
+  });
+}
+
+/**
+ * 共享模式重启：同一把跨窗口锁内串行执行，只按共享状态里的 PID 结束当前实例，
+ * 再启动新的 detached 服务并更新令牌；其他窗口通过状态监听自动换新令牌并重载。
+ * @param {string} url
+ * @returns {Promise<boolean>}
+ */
+async function restartSharedDsh(url) {
+  const paths = sharedPaths(url);
+  try { sharedService.ensureDir(paths.dir); } catch { /* noop */ }
+  const lock = await sharedService.acquireLock(paths.lockPath, {
+    timeoutMs: 95000,
+    staleMs: 60000,
+    pollMs: 200
+  });
+  if (!lock) return false;
+  try {
+    const state = sharedService.readState(url);
+    const stateTrusted = isSharedStateTrusted(url, state);
+    const oldChild = managedChild;
+    // 只有心跳/进程校验通过的共享状态 PID 才允许直接结束；陈旧状态只清理、不杀无关 PID。
+    const statePid = stateTrusted && state ? Number(state.pid) : null;
+    const oldPid = statePid || (oldChild && oldChild.pid) || null;
+    if (oldChild) {
+      killTree(oldChild);
+      managedChild = null;
+    }
+    if (oldPid && (!oldChild || oldPid !== oldChild.pid)) {
+      await killPidTree(oldPid);
+    }
+    // 等进程退出；陈旧状态/外部启动时退回按端口释放（仍会检测端口占用）。
+    let stillUp = false;
+    for (let i = 0; i < 10; i++) {
+      await sleep(400);
+      if (!(await checkUrl(url))) { stillUp = false; break; }
+      stillUp = true;
+    }
+    if (stillUp) {
+      const fallbackPort = getFallbackFreePort(url);
+      if (!fallbackPort) return false;
+      // 只有在端口上确实是可响应 DSH 令牌换发流程的服务时才允许兜底结束；
+      // 否则同端口可能是其他程序（或残留进程未退出），不能按端口误杀。
+      const identityToken = (state && typeof state.token === 'string' && state.token) || tokenForTarget(url) || '';
+      if (!(await verifyDshTokenHandshake(url, identityToken))) return false;
+      await freePort(fallbackPort);
+      for (let i = 0; i < 10; i++) {
+        await sleep(500);
+        if (!(await checkUrl(url))) break;
+      }
+      if (await checkUrl(url)) return false;
+    }
+    // 清理旧共享状态（本窗口守护进程对应状态即便心跳陈旧，也可安全清理；
+    // 否则只按校验后的真实 dsh PID 清理，最后兜底清掉陈旧状态）。
+    if (oldChild && state && Number(state.supervisorPid) === Number(oldChild.pid)) {
+      sharedService.removeState(url);
+    } else if (oldPid) {
+      sharedService.removeStateIfPid(url, oldPid);
+      if (!stateTrusted) sharedService.removeState(url);
+    } else {
+      sharedService.removeState(url);
+    }
+    // 让本窗口立即丢弃旧令牌，随后由新进程日志/共享状态填充新令牌。
+    if (dshLaunchTokenTarget === dshAuthTargetKey(url)) {
+      dshLaunchToken = null;
+      dshLaunchTokenTarget = null;
+    }
+    clearUserStopped(url);
+    const ok = await startDshAndWaitReady(url);
+    if (ok) {
+      syncSharedTokenFromDisk();
+      // 调用方（重启命令/引导）会立即渲染新面板，标记当前令牌避免轮询/监听重复重载。
+      noteSharedPanelRendered(url);
+    }
+    return ok;
+  } finally {
+    lock.release();
+  }
+}
+
 /**
  * 重启 dsh web：停掉当前 dsh、释放端口、重新启动并等待就绪。
- * 本窗口持有的 dsh 直接 killTree；本窗口未持有的（外部启动/残留）由 freePort 按端口释放，
- * 调用方需先征得用户确认，避免误杀其他窗口正在使用的 dsh。
+ * 共享模式走 restartSharedDsh（跨窗口锁 + 只结束共享状态记录的实例）；
+ * 非共享模式保持旧行为：本窗口持有的由 killTree 结束，外部启动/残留由 freePort 释放。
  * @returns {Promise<boolean>} 是否重启成功就绪。
  */
 async function restartDsh() {
   const url = getUrl();
+  if (sharedModeActive()) {
+    const ok = await restartSharedDsh(url);
+    if (ok) {
+      windowUsingSharedService = true;
+      updateSharedClientLease();
+    }
+    return ok;
+  }
   // 1. 结束本窗口启动的 dsh 进程树。
   if (managedChild) {
     killTree(managedChild);
     managedChild = null;
   }
-  // 2. 释放端口（兜底外部启动 / 残留进程）。
-  await freePort(getPort());
+  // 2. 释放端口（兜底外部启动 / 残留进程；URL 与自动启动端口不一致时不误杀配置端口）。
+  const fallbackPort = getFallbackFreePort(url);
+  if (fallbackPort) await freePort(fallbackPort);
   // 3. 等端口真正释放（最多约 5 秒）。
   for (let i = 0; i < 10; i++) {
     await sleep(500);
@@ -1843,6 +2819,78 @@ async function restartDsh() {
   }
   // 4. 重新启动并等待就绪（最多约 30 秒；含 --no-open 兼容回退）。
   return startDshAndWaitReady(url);
+}
+
+/**
+ * 显式停止共享 dsh web（只由「停止共享 dsh web」命令在用户确认后调用）。
+ * 优先按共享状态记录的 PID 结束进程树；状态里没有 PID 但端口仍有监听时，
+ * 才退回 freePort。最后清理共享状态和本窗口令牌。
+ * @param {string} url
+ * @returns {Promise<boolean>} 是否实际停止了服务或清理了状态
+ */
+async function stopSharedDsh(url) {
+  // 兜底停止外部实例时可能需要现有令牌做 DSH 身份握手；先同步一次日志/共享状态令牌。
+  if (sharedModeActive()) {
+    try { syncSharedTokenFromDisk(); } catch { /* noop */ }
+  }
+  const paths = sharedPaths(url);
+  try { sharedService.ensureDir(paths.dir); } catch { /* noop */ }
+  const lock = await sharedService.acquireLock(paths.lockPath, {
+    timeoutMs: 30000,
+    staleMs: 60000,
+    pollMs: 200
+  });
+  if (!lock) return false;
+  try {
+    const state = sharedService.readState(url);
+    const stateTrusted = isSharedStateTrusted(url, state);
+    const oldChild = managedChild;
+    const statePid = stateTrusted && state ? Number(state.pid) : null;
+    const pid = statePid || (oldChild && oldChild.pid) || null;
+    let stopped = false;
+    if (oldChild) {
+      killTree(oldChild);
+      managedChild = null;
+      stopped = true;
+    }
+    if (pid && (!oldChild || pid !== oldChild.pid)) {
+      await killPidTree(pid);
+      stopped = true;
+    }
+    for (let i = 0; i < 8; i++) {
+      await sleep(350);
+      if (!(await checkUrl(url))) break;
+    }
+    if (await checkUrl(url)) {
+      const fallbackPort = getFallbackFreePort(url);
+      if (!fallbackPort) return false;
+      // 仅按 PID 没能结束后，必须先确认目标确实是 DSH（令牌换发握手成功）才可按端口兜底。
+      const identityToken = (state && typeof state.token === 'string' && state.token) || tokenForTarget(url) || '';
+      if (!(await verifyDshTokenHandshake(url, identityToken))) return false;
+      await freePort(fallbackPort);
+      stopped = true;
+      for (let i = 0; i < 8; i++) {
+        await sleep(400);
+        if (!(await checkUrl(url))) break;
+      }
+    }
+    // 最终确认端口确实不可达后才落停止标记并清状态，避免杀进程失败仍向用户报“已停止”。
+    if (await checkUrl(url)) {
+      return false;
+    }
+    if (stopped || state) {
+      // 先落盘停止标记再清理状态，避免监听/轮询在状态消失窗口读到旧日志并自动拉起服务。
+      try { sharedService.markStopped(url); } catch { /* noop */ }
+    }
+    sharedService.removeState(url);
+    if (dshLaunchTokenTarget === dshAuthTargetKey(url)) {
+      dshLaunchToken = null;
+      dshLaunchTokenTarget = null;
+    }
+    return stopped || !!state;
+  } finally {
+    lock.release();
+  }
 }
 
 /**
@@ -1927,6 +2975,70 @@ function buildErrorHtml(reason) {
     <div class="hint">请确认 dsh 已安装，或点击面板顶部的“刷新”重试。</div>
     <div class="hint">如未安装 dsh 请参考：https://www.runoob.com/deepseek-harness/deepseek-harness-install.html</div>
   </div>
+</body>
+</html>`;
+}
+
+/**
+ * 未启动 / 已停止引导页：默认不自动启动 dsh，用户点击启动按钮后再启动。
+ * 点击后通过 postMessage('dsh-start') 通知宿主执行显式启动。
+ */
+function buildStartHtml(reason, stopped) {
+  const nonce = makeNonce();
+  const title = stopped ? 'DeepSeek Harness 已停止' : 'DeepSeek Harness 未启动';
+  const sub = reason || (stopped
+    ? '共享 dsh web 已被手动停止。'
+    : '打开面板时不会自动启动 dsh web，点击下方按钮后开始加载。');
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+<style>
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--vscode-editor-font-family, -apple-system, 'Segoe UI', sans-serif);
+    font-size: var(--vscode-editor-font-size, 13px);
+    color: var(--vscode-foreground);
+    background: var(--vscode-editor-background);
+  }
+  .box { text-align: center; max-width: 80%; }
+  .title { font-weight: 600; }
+  .sub { margin-top: 8px; color: var(--vscode-descriptionForeground); word-break: break-all; }
+  .hint { margin-top: 12px; color: var(--vscode-descriptionForeground); }
+  button {
+    margin-top: 18px;
+    padding: 8px 20px;
+    border: none;
+    border-radius: 4px;
+    font-size: inherit;
+    cursor: pointer;
+    color: var(--vscode-button-foreground, #fff);
+    background: var(--vscode-button-background, #0e639c);
+  }
+  button:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
+  button:disabled { opacity: .6; cursor: default; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="title">${escapeHtml(title)}</div>
+    <div class="sub">${escapeHtml(sub)}</div>
+    <button id="dsh-start-btn" type="button">启动 DeepSeek Harness</button>
+    <div class="hint">启动后可继续使用；需要强制重启时点击面板顶部的「重启 dsh web」。</div>
+  </div>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    const btn = document.getElementById('dsh-start-btn');
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      btn.textContent = '正在启动…';
+      vscode.postMessage({ type: 'dsh-start' });
+    });
+  </script>
 </body>
 </html>`;
 }
@@ -2075,6 +3187,14 @@ function buildIframeHtml(url, scale, requestedFileLinkMode) {
     current = n;
     frame.style.zoom = String(n);
   }
+  // 编辑器/面板失焦时通知宿主清除自动引用 chip：
+  // - 点击进入外层 webview 或跨域 iframe 时父窗口会先失焦（blur），随后可能收到 focus；
+  // - 整个 VS Code 窗口失焦由扩展侧 onDidChangeWindowState 处理。
+  function notifyHostWebviewFocusChange() {
+    try { vscode.postMessage({ type: 'dsh-webview-focus' }); } catch (e) { /* ignore */ }
+  }
+  window.addEventListener('focus', notifyHostWebviewFocusChange);
+  window.addEventListener('blur', notifyHostWebviewFocusChange);
   window.addEventListener('message', function (event) {
     var data = event.data;
     if (!data) return;
@@ -2337,6 +3457,54 @@ const VENDORED_PLUGINS_DIR = 'vendor';
  */
 function vendoredPluginSpec(name) {
   return 'file:./' + VENDORED_PLUGINS_DIR + '/' + name;
+}
+
+/**
+ * 关闭内置插件开关时，移除 profile 中的依赖声明、bundle 登记以及落盘副本，
+ * 避免插件关闭后仍被已安装的 DSH 继续加载。
+ * @returns {Promise<boolean>} 本次是否确实移除了内容（true 时提示重启 dsh web 生效）。
+ */
+async function removeBundledPlugin(profileDir, plugin) {
+  let changed = false;
+  try {
+    const pkgFile = path.join(profileDir, 'package.json');
+    const pkg = await readJsonFile(pkgFile);
+    if (pkg) {
+      let pkgChanged = false;
+      if (pkg.dependencies && Object.prototype.hasOwnProperty.call(pkg.dependencies, plugin)) {
+        delete pkg.dependencies[plugin];
+        pkgChanged = true;
+      }
+      const bundles = pkg.dsh && pkg.dsh.profile && pkg.dsh.profile.bundles;
+      if (Array.isArray(bundles)) {
+        const next = bundles.filter((b) => b !== plugin);
+        if (next.length !== bundles.length) {
+          pkg.dsh.profile.bundles = next;
+          pkgChanged = true;
+        }
+      }
+      if (pkgChanged) {
+        await writeJsonFile(pkgFile, pkg);
+        changed = true;
+      }
+    }
+  } catch (e) {
+    console.warn(`[DeepSeek Harness] 移除插件 ${plugin} 的 profile 声明失败：`, e && e.message ? e.message : e);
+  }
+  for (const dir of [path.join(profileDir, VENDORED_PLUGINS_DIR, plugin), path.join(profileDir, 'node_modules', plugin)]) {
+    try {
+      await fs.promises.access(dir);
+    } catch {
+      continue; // 目录不存在，无需移除
+    }
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true });
+      changed = true;
+    } catch (e) {
+      console.warn(`[DeepSeek Harness] 移除插件目录 ${dir} 失败：`, e && e.message ? e.message : e);
+    }
+  }
+  return changed;
 }
 
 /**
@@ -2696,6 +3864,28 @@ function fileLinkAction() {
  * @returns {Promise<boolean>} 本次是否发生了新增/升级安装（true 时通常需重启 dsh web 生效）。
  */
 async function ensureDshPlugins() {
+  // 共享 dsh 时所有窗口共用同一个 ~/.dsh profile，安装插件需跨窗口串行，
+  // 避免两个窗口同时写 profile/插件目录。拿锁超时则退回原逻辑（不阻塞面板）。
+  let lock = null;
+  if (sharedModeActive()) {
+    try {
+      const paths = sharedPaths();
+      sharedService.ensureDir(paths.dir);
+      lock = await sharedService.acquireLock(paths.pluginLockPath, {
+        timeoutMs: 120000,
+        staleMs: 300000,
+        pollMs: 250
+      });
+    } catch { /* 锁不可用时退回原逻辑 */ }
+  }
+  try {
+    return await ensureDshPluginsLocked();
+  } finally {
+    if (lock) lock.release();
+  }
+}
+
+async function ensureDshPluginsLocked() {
   const profileDir = dshWebProfileDir();
   try {
     const installed = await installedPluginVersion(profileDir, DSH_PLUGIN_NAME);
@@ -2719,14 +3909,19 @@ async function ensureDshPlugins() {
       if (await ensureClipboardPlugin(profileDir)) {
         changed = true;
       }
+    } else if (await removeBundledPlugin(profileDir, CLIPBOARD_PLUGIN_NAME)) {
+      // 关闭开关时移除已安装副本与声明，避免「关了还在生效」。
+      changed = true;
     }
     // 内置工作区文件链接插件（文件随扩展直接写入，不走 npm）：
     // 让 DSH 对话里的工作区文件/文件夹链接改在 VS Code 资源管理器中定位并打开。
-    // 配置为 off（不接管）时不安装/不更新，插件不动 DSH 既有行为。
+    // 配置为 off（不接管）时不安装/不更新并清理已装副本，插件不动 DSH 既有行为。
     if (fileLinkAction() !== 'off') {
       if (await ensureFileLinkPlugin(profileDir)) {
         changed = true;
       }
+    } else if (await removeBundledPlugin(profileDir, FILE_LINK_PLUGIN_NAME)) {
+      changed = true;
     }
     // 内置外链/登录链接插件（文件随扩展直接写入，不走 npm）：
     // 面板内 window.open（典型：DeepSeek 账号登录的授权页）改为在客户端系统浏览器打开。
@@ -2735,6 +3930,8 @@ async function ensureDshPlugins() {
       if (await ensureOpenExternalPlugin(profileDir)) {
         changed = true;
       }
+    } else if (await removeBundledPlugin(profileDir, OPEN_EXTERNAL_PLUGIN_NAME)) {
+      changed = true;
     }
     // 内置浮层纠偏插件（文件随扩展直接写入，不走 npm）：
     // 长转录里锚定浮层会被算到视口外；插件把跑出视口的浮层纠正回可视区。
@@ -2743,6 +3940,8 @@ async function ensureDshPlugins() {
       if (await ensurePopoverFixPlugin(profileDir)) {
         changed = true;
       }
+    } else if (await removeBundledPlugin(profileDir, POPOVER_FIX_PLUGIN_NAME)) {
+      changed = true;
     }
     // 内置路径引用插件（文件随扩展直接写入，不走 npm）：
     // 资源管理器右键「加入对话框引用」时，把纯路径插入 DSH 输入框。
@@ -2815,10 +4014,20 @@ function candidateLinkUris(p, folders) {
   return out;
 }
 
+/** 解析路径真实位置（跟随符号链接/目录联接）；失败返回 null。 */
+async function realPathMaybe(p) {
+  try {
+    return await fs.promises.realpath(p);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 把链接里的路径解析为「当前 VS Code 工作区内真实存在的文件/文件夹」。
  * 解析顺序：原样 → 去掉尾部行号（`:12` / `#L12`）再试；相对路径对每个工作区文件夹
- * 各拼一个候选，绝对路径按原样；候选一律要求落在某个工作区文件夹内且 stat 成功。
+ * 各拼一个候选，绝对路径按原样；候选一律要求字面路径及符号链接真实路径都落在某个
+ * 工作区文件夹内且 stat 成功。
  * 这是「前提：VS Code 打开的工作区里包含该文件/文件夹」的落点。
  * @param {unknown} raw 链接里的路径文本
  * @returns {Promise<{uri: any, kind: 'file'|'folder'} | null>}
@@ -2828,6 +4037,11 @@ async function resolveWorkspaceTarget(raw) {
   if (folders.length === 0) return null;
   const cleaned = normalizeLinkPath(raw);
   if (cleaned === '' || cleaned.length > 4096 || /[\u0000-\u001f\u007f]/.test(cleaned)) return null;
+  const folderRealPaths = [];
+  for (const f of folders) {
+    const rp = await realPathMaybe(f.uri.fsPath);
+    folderRealPaths.push(rp || path.resolve(f.uri.fsPath));
+  }
   const variants = [cleaned];
   const withoutLine = cleaned.replace(/[:#]L?\d+(?:-\d+)?$/i, '');
   if (withoutLine !== cleaned && withoutLine !== '') variants.push(withoutLine);
@@ -2836,6 +4050,9 @@ async function resolveWorkspaceTarget(raw) {
       if (!folders.some((f) => isInsideFolder(uri.fsPath, f.uri.fsPath))) continue;
       try {
         const stat = await vscode.workspace.fs.stat(uri);
+        // stat 会跟随符号链接：必须再核对真实路径，防止工作区内 symlink/junction 指向工作区外。
+        const realTarget = await realPathMaybe(uri.fsPath);
+        if (!realTarget || !folderRealPaths.some((realFolder) => isInsideFolder(realTarget, realFolder))) continue;
         return { uri, kind: stat.type === vscode.FileType.Directory ? 'folder' : 'file' };
       } catch {
         // 该候选不存在：试下一个
@@ -2932,6 +4149,15 @@ async function revealWorkspaceTarget(msg, webview) {
  * @param {any} [webview] 发起消息的 webview（用于回执；老调用点可省略）
  */
 function handleWebviewMessage(msg, webview) {
+  if (msg && msg.type === 'dsh-start') {
+    startFromPanel().catch((e) => console.error('[DeepSeek Harness] 启动按钮处理失败：', e));
+    return;
+  }
+  if (msg && msg.type === 'dsh-webview-focus') {
+    // webview/iframe 获得焦点（或窗口失焦）：编辑器不在焦点上，清除自动选区引用。
+    if (clearAutoSelectionHandler) clearAutoSelectionHandler();
+    return;
+  }
   if (msg && msg.type === 'dsh-open-link' && typeof msg.url === 'string') {
     const u = msg.url;
     if (/^https?:\/\//i.test(u)) {
@@ -2989,6 +4215,53 @@ function getTabDisplayUrl(displayUrl) {
  * @returns {Promise<{ok: true, html: string} | {ok: false, kind: 'not-installed'|'unreachable'|'unloadable'|'unauthorized', reason: string}>}
  */
 async function preparePanelHtml(isTab) {
+  // 多窗口共享：登记窗口租约、监听共享状态变化（按需创建，不影响非共享模式）。
+  ensureSharedWindowRuntime();
+  const url = getUrl();
+  const runningNow = await checkUrl(url);
+  // 每个新窗口打开面板默认不启动、也不自动接入：即使其他窗口已启动共享 dsh，
+  // 也先显示启动按钮，点击后才复用/启动服务并加载面板。
+  if (!windowStartApproved) {
+    if (runningNow) {
+      return {
+        ok: false,
+        kind: 'idle',
+        reason: '检测到 dsh web 已在运行（可能由其他窗口启动）。点击下方「启动 DeepSeek Harness」按钮连接并加载面板。'
+      };
+    }
+    if (isUserStopped(url)) {
+      return {
+        ok: false,
+        kind: 'stopped',
+        reason: '共享 dsh web 已被手动停止。点击下方「启动 DeepSeek Harness」重新启动。'
+      };
+    }
+    return {
+      ok: false,
+      kind: 'idle',
+      reason: '当前未检测到运行中的 dsh web（' + dshConnectionHint(url) + '）。点击下方按钮启动。'
+    };
+  }
+  if (!runningNow) {
+    // 已连接后服务意外退出：回到启动按钮页，后续需要再次点击按钮。
+    windowStartApproved = false;
+    if (windowUsingSharedService) {
+      windowUsingSharedService = false;
+      updateSharedClientLease();
+    }
+    if (isUserStopped(url)) {
+      return {
+        ok: false,
+        kind: 'stopped',
+        reason: '共享 dsh web 已被手动停止。点击下方「启动 DeepSeek Harness」重新启动。'
+      };
+    }
+    return {
+      ok: false,
+      kind: 'idle',
+      reason: '当前未检测到运行中的 dsh web（' + dshConnectionHint(url) + '）。点击下方按钮启动。'
+    };
+  }
   // 先确保 dsh 已安装（远程场景即在服务器上检查/安装）。
   const installed = await ensureDshInstalled();
   if (!installed) {
@@ -3006,7 +4279,11 @@ async function preparePanelHtml(isTab) {
   const pluginInstalled = await ensureDshPlugins();
   if (pluginInstalled && (await checkUrl(getUrl()))) {
     // 服务已在运行但插件刚装上/被修复，需重启 dsh web 才加载。
-    vscode.window.showInformationMessage('已自动安装/更新或修复 DSH 配套插件（dsh-drop-caret / dsh-webview-clipboard / dsh-vscode-file-links / dsh-vscode-open-external / dsh-webview-popover-fix / dsh-vscode-path-insert）。这些插件可能被 dsh plugin 命令清理过（Issue #31），请点击面板顶部的「重启 dsh web」使其生效。');
+    const others = countOtherSharedClients();
+    const sharedHint = others > 0
+      ? ` 当前还有另外 ${others} 个 VS Code 窗口共享此 dsh web，重启会中断它们正在运行的任务。`
+      : '';
+    vscode.window.showInformationMessage('已自动安装/更新/移除或修复 DSH 配套插件（dsh-drop-caret / dsh-webview-clipboard / dsh-vscode-file-links / dsh-vscode-open-external / dsh-webview-popover-fix / dsh-vscode-path-insert）。这些插件可能被 dsh plugin 命令清理过（Issue #31），请点击面板顶部的「重启 dsh web」使其生效。' + sharedHint);
   }
 
   const ok = await ensureRunningOnce();
@@ -3057,7 +4334,9 @@ async function render(view) {
     view.webview.html = buildSuspendedHtml();
     return;
   }
-  view.description = dshConnectionHint(getUrl());
+  const renderUrl = getUrl();
+  const renderSeq = ++panelRenderEpoch;
+  view.description = dshConnectionHint(renderUrl);
   view.webview.html = buildLoadingHtml();
   let r;
   try {
@@ -3065,15 +4344,107 @@ async function render(view) {
   } catch {
     r = { ok: false, kind: 'unloadable', reason: '面板加载失败。请核对 DSH 地址及远程端口转发后刷新。' };
   }
-  // await 期间视图可能已被关闭；只有仍是当前活动视图时才继续渲染。
-  if (activeView !== view || activeTab) return;
-  if (!r.ok) {
-    view.description = r.kind === 'not-installed' ? '未安装 dsh' : (r.kind === 'unloadable' ? '无法加载' : '未连接');
-    view.webview.html = buildErrorHtml(r.reason);
+  // await 期间视图可能已被关闭、切到标签页、被更新渲染替换，或服务已被手动停止；
+  // 只有仍是当前活动视图且代次未变化时才允许写入，避免旧结果覆盖已停止页。
+  if (activeView !== view || activeTab || renderSeq !== panelRenderEpoch) {
+    clearStaleWindowPanelState(renderUrl);
     return;
   }
-  view.description = dshConnectionHint(getUrl());
+  if (!r.ok) {
+    if (r.kind === 'idle' || r.kind === 'stopped') {
+      // 注意：如果当前标签页视图仍打开，不在这里重置 windowStartApproved（侧边栏被挂起时）
+      if (r.kind === 'stopped') windowStartApproved = false;
+      view.description = r.kind === 'stopped' ? '已停止' : '未启动';
+      view.webview.html = buildStartHtml(r.reason, r.kind === 'stopped');
+      if (r.kind === 'stopped') sharedStopPageShown.add(dshAuthTargetKey(renderUrl));
+    } else {
+      view.description = r.kind === 'not-installed' ? '未安装 dsh' : (r.kind === 'unloadable' ? '无法加载' : '未连接');
+      view.webview.html = buildErrorHtml(r.reason);
+    }
+    noteSharedPanelRendered(renderUrl);
+    return;
+  }
+  sharedStopPageShown.delete(dshAuthTargetKey(renderUrl));
+  view.description = dshConnectionHint(renderUrl);
   view.webview.html = r.html;
+  noteSharedPanelRendered(renderUrl);
+}
+
+/** 面板启动按钮：显式启动 dsh web（忽略「默认不自动启动」与手动停止标记），完成后重新渲染面板。 */
+async function startFromPanel() {
+  return runSharedLocalOperation(startFromPanelInner);
+}
+
+async function startFromPanelInner() {
+  const url = getUrl();
+  // 使启动前已在途的旧 render/reloadTab 结果失效，避免旧页面覆盖启动加载/结果。
+  panelRenderEpoch += 1;
+  const startSeq = panelRenderEpoch;
+  clearUserStopped(url);
+  const view = activeView;
+  const tab = activeTab;
+  const isTabTarget = !!tab;
+  const targetGone = () => (isTabTarget
+    ? !(tab && activeTab === tab)
+    : !(view && activeView === view && !activeTab));
+  const clearUnapprovedLease = () => {
+    if (!windowStartApproved && (windowUsingSharedService || sharedLeaseTarget)) {
+      windowUsingSharedService = false;
+      updateSharedClientLease();
+    }
+  };
+  const abortIfStale = () => {
+    if (targetGone()) {
+      // 发起启动的面板/标签页已关闭或被替换：不要让旧启动给当前窗口留下租约或批准状态。
+      clearUnapprovedLease();
+      releaseWindowStateWhenNoPanel();
+      return true;
+    }
+    if (startSeq !== panelRenderEpoch) return true;
+    return false;
+  };
+  if (tab) {
+    try { tab.webview.html = buildLoadingHtml(); } catch { /* noop */ }
+  } else if (view) {
+    view.description = '正在启动';
+    view.webview.html = buildLoadingHtml();
+  }
+  const showFailure = (reason) => {
+    if (targetGone() || startSeq !== panelRenderEpoch) return;
+    if (isTabTarget && activeTab === tab) {
+      try { tab.webview.html = buildStartHtml(reason, false); } catch { /* noop */ }
+    } else if (activeView === view) {
+      activeView.description = '未启动';
+      activeView.webview.html = buildStartHtml(reason, false);
+    }
+  };
+  try {
+    const installed = await ensureDshInstalled();
+    if (abortIfStale()) return;
+    if (!installed) {
+      showFailure('未检测到 DeepSeek Harness (dsh)，无法启动。请先安装后点击此按钮重试。');
+      return;
+    }
+    // 配套插件在启动前就位，避免服务启动后再装插件导致需要二次重启。
+    await ensureDshPlugins();
+    if (abortIfStale()) return;
+    const ok = await ensureRunningOnce({ force: true });
+    if (abortIfStale()) return;
+    if (!ok) {
+      showFailure('启动 dsh web 失败，请确认端口未被占用、dsh 可正常启动后重试。');
+      return;
+    }
+    windowStartApproved = true;
+    if (isTabTarget && activeTab === tab && tabReloadFn) {
+      await tabReloadFn();
+    } else if (activeView === view || !isTabTarget) {
+      if (activeView) await render(activeView);
+    }
+  } catch (e) {
+    console.error('[DeepSeek Harness] 启动 dsh web 失败：', e);
+    if (abortIfStale()) return;
+    showFailure('启动 dsh web 失败：' + (e && e.message ? e.message : String(e)));
+  }
 }
 
 // dsh 0.1.2-rc 起把 /api RPC 端点从「点号」改为「命名空间/方法」斜杠规范
@@ -3396,6 +4767,8 @@ function listChatSessionFiles(lookbackMinOverride) {
 // =====================================================================
 
 const DSH_MODEL_MAP_KEY = 'dsh.modelSessions';
+// 会话映射写入串行链：并发聊天各自合并最新映射后依次落盘，避免 read-modify-write 竞态。
+let modelMapWriteChain = Promise.resolve();
 
 /**
  * 提取消息列表里第一个/最后一个/倒数第二个真实用户提问。
@@ -4033,6 +5406,29 @@ function buildDshTaskText(messages, opts) {
   return parts.join('\n\n');
 }
 
+function lastLmUserRawText(messages) {
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    const role = m.role;
+    if (role !== 'user' && role !== 1 && role !== 'User') continue;
+    if (typeof m.content === 'string') return m.content;
+    if (!Array.isArray(m.content)) return '';
+    return m.content
+      .map((p) => {
+        if (!p) return '';
+        if (typeof p === 'string') return p;
+        if (typeof p.value === 'string') return p.value;
+        if (typeof p.content === 'string') return p.content;
+        if (typeof p.text === 'string') return p.text;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
 /**
  * 识别 VS Code 的 UI 辅助合成请求（进度文案/标题生成等），返回 { kind, count, scenario, titleSeed } 或 null。
  * 这些请求不是用户提问，不应转发给 DSH。
@@ -4042,13 +5438,16 @@ function buildDshTaskText(messages, opts) {
 function detectSyntheticRequest(messages) {
   const q = lastLmUserText(messages);
   if (!q) return null;
+  // 真实用户提问通常被 VS Code 包在 <userRequest>/<prompt> 里；带包装的一律不当合成请求，
+  // 避免用户正常提问恰好以模板语句开头时被本地吞掉。
+  const raw = lastLmUserRawText(messages);
+  if (/<\/?(?:userRequest|prompt)(?:\s[^>]*)?>/i.test(raw)) return null;
   let m = q.match(/generate exactly (\d+) unique progress messages for the "([^"]+)" scenario/i);
   if (m) return { kind: 'progress', count: parseInt(m[1], 10) || 10, scenario: m[2] || 'task' };
   m = q.match(/write a brief title for the following request[:：]\s*([\s\S]*)/i);
   if (m) return { kind: 'title', titleSeed: (m[1] || '').trim() };
-  if (/^Please generate/i.test(q) || /^Return only a JSON array/i.test(q)) {
-    return { kind: 'generic' };
-  }
+  // 不再用泛化前缀（Please generate / Return only a JSON array）本地回 []：
+  // 普通用户提问同样会以此开头，此前会误吞真实提问；仅保留特征明确的 UI 模板。
   return null;
 }
 
@@ -4149,19 +5548,83 @@ function applyDshEvents(events, state, progress) {
   return st;
 }
 
-async function replayDshAnswer(base, sid, timeoutMs, progress, token) {
-  const deadline = Date.now() + timeoutMs;
+/**
+ * 无显式游标时，回放起点取历史中最后一个 turn/end 的 seq：
+ * 新一轮尚未产生 turn/start 时，不会把上一轮的 turn/start 之后事件当成本轮答案重放。
+ * @param {any[]} events
+ * @returns {number}
+ */
+function replayBaseSeq(events) {
+  let seq = 0;
+  for (const item of events || []) {
+    const e = item && item.event ? item.event : item;
+    if (e && typeof e.seq === 'number' && e.type === 'turn/end' && e.seq > seq) seq = e.seq;
+  }
+  return seq;
+}
+
+/**
+ * 判断当前请求是否属于「同一提问的进行中重复投递」。
+ * 只合并 pending 中的回合；已完成回合不再仅凭 20 秒内同文被当作重复投递回放旧答案。
+ */
+function canReplayPendingDshRequest(entry, workspacePath, currentPrompt, currentAttachSig, now = Date.now()) {
+  if (!entry || !entry.dshSessionId || entry.workspacePath !== workspacePath) return false;
+  if (entry.pending !== true) return false;
+  if (entry.lastUserText !== currentPrompt) return false;
+  if ((entry.lastAttachSig || '') !== currentAttachSig) return false;
+  return typeof entry.lastUsedAt === 'number' && (now - entry.lastUsedAt) < 20 * 1000;
+}
+
+/**
+ * 读取会话历史的带重试封装：初始游标拿不到时不能默认为 0（否则会把历史里的上一轮当成本轮答案回放）。
+ * @param {string} base
+ * @param {string} sid
+ * @param {{attempts?: number, retryDelayMs?: number, fetchSessionHistory?: Function}} [options]
+ * @returns {Promise<any>}
+ */
+async function fetchSessionHistoryWithRetry(base, sid, options = {}) {
+  const fetchFn = typeof options.fetchSessionHistory === 'function' ? options.fetchSessionHistory : fetchSessionHistory;
+  const attempts = Math.max(1, Number(options.attempts) || 3);
+  const delayMs = Math.max(0, Number.isFinite(options.retryDelayMs) ? Number(options.retryDelayMs) : 500);
+  let lastErr = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return await fetchFn(base, sid);
+    } catch (e) {
+      lastErr = e;
+      if (attempt + 1 < attempts) await sleep(delayMs);
+    }
+  }
+  throw lastErr || new Error('读取 DSH 会话历史失败');
+}
+
+/** 取会话历史事件里的最大 seq。 */
+function maxDshEventSeq(events) {
   let lastSeq = 0;
+  for (const item of events || []) {
+    const e = item && item.event ? item.event : item;
+    if (e && typeof e.seq === 'number' && e.seq > lastSeq) lastSeq = e.seq;
+  }
+  return lastSeq;
+}
+
+async function replayDshAnswer(base, sid, timeoutMs, progress, token, opts = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastSeq = null;
   let started = false;
   let emitted = false;
-  try {
-    const pre = await fetchSessionHistory(base, sid);
-    const events = (pre && Array.isArray(pre.events)) ? pre.events : [];
-    for (const item of events) {
-      const e = item && item.event ? item.event : item;
-      if (e && typeof e.seq === 'number' && e.type === 'turn/start') lastSeq = e.seq > 0 ? e.seq - 1 : 0;
+  if (typeof opts.fromSeq === 'number' && Number.isFinite(opts.fromSeq)) {
+    lastSeq = Math.max(0, opts.fromSeq);
+  } else {
+    try {
+      const pre = await fetchSessionHistoryWithRetry(base, sid, { attempts: 3, retryDelayMs: 500 });
+      const events = (pre && Array.isArray(pre.events)) ? pre.events : [];
+      lastSeq = replayBaseSeq(events);
+    } catch (e) {
+      progress.report(makeTextPart('> ⚠️ 无法读取 DSH 会话历史，已停止回放。可到 DSH 面板查看。'));
+      return;
     }
-  } catch (_) { /* 拿不到起点就从 0 开始 */ }
+  }
   while (Date.now() < deadline) {
     if (token.isCancellationRequested) return;
     let hist;
@@ -4196,7 +5659,6 @@ async function replayDshAnswer(base, sid, timeoutMs, progress, token) {
  * @returns {Promise<void>}
  */
 async function handleDshModelRequest(model, messages, options, progress, token) {
-  const base = await apiBase();
   // 解析模型选择：dsh-deepseek-* 固定映射 DeepSeek 官方模型；dsh 条目跟随 VS Code 配置
   const fixed = resolveDshModelSelection((model && model.id) || 'dsh');
   const provider = fixed ? fixed.provider : cfg().get('dshPanel.chatProvider', '');
@@ -4218,6 +5680,29 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
   // 提前并行定位当前聊天 sessionId（聊天文件名）：落盘有几秒竞态，
   // 提前开始轮询可把等待藏在 DSH 就绪检查之后，不拖慢首答。
   const sessionIdPromise = currentPrompt ? locateModelChatSessionId(currentPrompt, messages) : Promise.resolve(null);
+  let activeEntry = null;
+  let activeMap = null;
+  let activeChatKey = null;
+  // 只把当前聊天负责的条目合并进 globalState 最新映射，并按写入链串行，
+  // 避免并发聊天整表写回或异步 update 期间互相覆盖。
+  async function persistModelMap() {
+    if (!activeEntry) return;
+    const entryToSave = activeEntry;
+    const task = modelMapWriteChain.then(async () => {
+      try {
+        const latest = Object.assign({}, gContext.globalState.get(DSH_MODEL_MAP_KEY) || {});
+        const keys = new Set();
+        if (activeChatKey) keys.add(activeChatKey);
+        for (const k of Object.keys(activeMap || {})) {
+          if (activeMap[k] === activeEntry) keys.add(k);
+        }
+        for (const k of keys) latest[k] = entryToSave;
+        await gContext.globalState.update(DSH_MODEL_MAP_KEY, latest);
+      } catch (_) { /* 映射持久化失败不应中断当前回答 */ }
+    });
+    modelMapWriteChain = task;
+    await task;
+  }
   try {
     // 合成请求（VS Code UI 辅助）：本地秒答，不转发 DSH、不建 DSH 会话
     const synthetic = detectSyntheticRequest(messages);
@@ -4239,11 +5724,15 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       progress.report(makeTextPart('❌ 未检测到 DeepSeek Harness (dsh)。请安装 npm install -g @deepseek-ai/dsh，或打开 DSH 面板触发自动安装。'));
       return;
     }
-    const running = await ensureRunningOnce();
+    // 模型桥接属于显式调用 DSH 模型，是否自动启动遵循 dshPanel.autoStart（默认关闭）。
+    const running = await ensureRunningOnce({ allowAutoStart: true });
     if (!running) {
-      progress.report(makeTextPart('❌ 无法连接 DSH 服务（' + getUrl() + '）。请打开 DSH 面板确认其已启动。'));
+      progress.report(makeTextPart('❌ 无法连接 DSH 服务（' + getUrl() + '）。请打开 DSH 面板点击启动按钮，或在设置中开启 dshPanel.autoStart。'));
       return;
     }
+    // 必须在确认服务/代理就绪后再解析基址：提前调用会在冷启动时固化裸地址（无 Cookie），
+    // 导致本次请求所有 RPC 直连吃 401，且无服务时会空等 waitAuthed。
+    const base = await apiBase();
     // 映射漂移自检（每次扩展会话一次，DSH 已确认可达）：模型改名后不再静默回落。
     checkDshModelDrift().catch(() => {});
 
@@ -4386,16 +5875,17 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
         break;
       }
     }
-    // 去重：VS Code 会把同一次提问投递两次（「裸提问」+「instructions+<prompt>提问」），
-    // 归一化后 currentPrompt 相同且附件签名一致；此时若该会话已有进行中/已完成的同题
-    // 回合（20 秒内），直接回放答案，避免 DSH 出现两个会话或同题重复提交。
-    if (entry && entry.dshSessionId && entry.workspacePath === workspacePath
-      && entry.lastUserText === currentPrompt
-      && (entry.lastAttachSig || '') === currentAttachSig
-      && (entry.pending || entry.completed)
-      && entryFresh(entry, 20 * 1000)) {
+    // 去重：仅合并「进行中」的同题重复投递（VS Code 裸提问/带上下文双投递），
+    // 并回放该轮游标之后的真实新事件；已完成回合视为用户的新一轮提问，绝不回放旧答案。
+    if (canReplayPendingDshRequest(entry, workspacePath, currentPrompt, currentAttachSig)) {
+      const latestMap = gContext.globalState.get(DSH_MODEL_MAP_KEY) || {};
+      const latestEntry = latestMap[chatKey];
+      const fromSeq = latestEntry && latestEntry.dshSessionId === entry.dshSessionId
+        && typeof latestEntry.cursorBeforePrompt === 'number' && Number.isFinite(latestEntry.cursorBeforePrompt)
+        ? latestEntry.cursorBeforePrompt
+        : undefined;
       progress.report(makeTextPart(DSH_ANSWER_MARKER));
-      await replayDshAnswer(base, entry.dshSessionId, Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000, progress, token);
+      await replayDshAnswer(base, entry.dshSessionId, Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000, progress, token, { fromSeq });
       return;
     }
     let sid = null;
@@ -4418,15 +5908,16 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
           if (delta.trim()) taskText = delta;
         }
       }
-      // 模型/档位切换：与上次选择不一致时重新 selectModel（同一聊天保持同一 DSH 会话）
+      // 模型/档位切换：只有选择成功才记录 selection；失败保留未选中状态，下轮会重试并提示。
       if (selectionKey && entry.selection !== selectionKey) {
-        try {
-          await selectModelForSession(base, sid, provider, chatModel, effort);
+        const selected = await selectModelForSession(base, sid, provider, chatModel, effort);
+        if (selected.ok) {
           entry.selection = selectionKey;
-        } catch (e) {
-          // 会话已不存在时让后面的 session.prompt 走统一恢复流程，不在这里提前失败。
-          if (!isMissingDshSessionError(e)) throw e;
+          dshModelSelectWarnedKey = '';
+        } else if (!selected.missingSession) {
+          warnModelSelectFailure(progress, selectionKey, selected.error);
         }
+        // 会话已不存在时让后面的 session.prompt 走统一恢复流程，不在这里提前失败。
       }
       // 找不到上次提问（消息被编辑等）则用全量（重复但正确）
     } else {
@@ -4439,16 +5930,25 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
       entry = { dshSessionId: sid, workspacePath, lastUserText: '', selection: '', pending: false, completed: false, lastUsedAt: Date.now() };
       map[chatKey] = entry;
       if (selectionKey) {
-        await selectModelForSession(base, sid, provider, chatModel, effort);
-        entry.selection = selectionKey;
+        const selected = await selectModelForSession(base, sid, provider, chatModel, effort);
+        if (selected.ok) {
+          entry.selection = selectionKey;
+          dshModelSelectWarnedKey = '';
+        } else if (!selected.missingSession) {
+          warnModelSelectFailure(progress, selectionKey, selected.error);
+        }
       }
     }
     entry.lastUserText = currentPrompt;
     entry.lastAttachSig = currentAttachSig;
     entry.pending = true;
     entry.completed = false;
+    entry.cursorBeforePrompt = null;
     entry.lastUsedAt = Date.now();
-    await gContext.globalState.update(DSH_MODEL_MAP_KEY, map);
+    activeEntry = entry;
+    activeMap = map;
+    activeChatKey = chatKey;
+    await persistModelMap();
     if (!taskText.trim()) taskText = currentPrompt || '[图片]';
     // 先取事件游标（必须在提交任务之前，避免把 turn/start 一并吃掉导致流式判定失效）
     const timeoutMs = Number(cfg().get('dshPanel.chatTimeoutMs', 900000)) || 900000;
@@ -4457,13 +5957,15 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     let started = false;
     let emitted = false;
     try {
-      const pre = await fetchSessionHistory(base, sid);
-      const preEvents = (pre && Array.isArray(pre.events)) ? pre.events : [];
-      for (const item of preEvents) {
-        const e = item && item.event ? item.event : item;
-        if (e && typeof e.seq === 'number' && e.seq > lastSeq) lastSeq = e.seq;
-      }
-    } catch (_) { /* 读不到游标从 0 开始 */ }
+      const pre = await fetchSessionHistoryWithRetry(base, sid, { attempts: 3, retryDelayMs: 500 });
+      lastSeq = maxDshEventSeq(pre && pre.events);
+    } catch (cursorErr) {
+      // 拿不到提交前游标就绝不能按 0 继续：历史事件会重放上一轮并在旧的 turn/end 提前结束。
+      throw new Error('读取 DSH 会话事件游标失败，未发送提问：' + (cursorErr && cursorErr.message ? cursorErr.message : String(cursorErr || 'unknown')));
+    }
+    // 提交前游标存入映射：重复投递回放时只读取该游标之后的新事件，避免重放上一轮。
+    entry.cursorBeforePrompt = lastSeq;
+    await persistModelMap();
 
     let promptContent = buildLmPromptContent(taskText, currentImages);
     const submitPrompt = async (content) => {
@@ -4507,14 +6009,19 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
         entry.lastAttachSig = currentAttachSig;
         entry.pending = true;
         entry.completed = false;
+        entry.cursorBeforePrompt = 0;
         entry.lastUsedAt = Date.now();
         if (selectionKey) {
-          try {
-            await selectModelForSession(base, newSid, provider, chatModel, effort);
+          const selected = await selectModelForSession(base, newSid, provider, chatModel, effort);
+          if (selected.ok) {
             entry.selection = selectionKey;
-          } catch (_) { /* 模型选择失败不阻断会话恢复，按 DSH 默认模型运行 */ }
+            dshModelSelectWarnedKey = '';
+          } else if (!selected.missingSession) {
+            // 模型选择失败不阻断会话恢复，但不标记已选，按 DSH 默认模型运行并下轮重试。
+            warnModelSelectFailure(progress, selectionKey, selected.error);
+          }
         }
-        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        await persistModelMap();
         taskText = fullTaskText || taskText;
         promptContent = buildLmPromptContent(taskText, currentImages);
         await submitPrompt(promptContent);
@@ -4530,7 +6037,8 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
     while (Date.now() < deadline) {
       if (token.isCancellationRequested) {
         entry.pending = false;
-        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        entry.cursorBeforePrompt = null;
+        await persistModelMap();
         progress.report(makeTextPart('\n\n> ⏹ 已停止等待。任务仍在 DSH 中运行，可到 DSH 面板查看。'));
         return;
       }
@@ -4539,7 +6047,8 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
         hist = await fetchSessionHistory(base, sid);
       } catch (e) {
         entry.pending = false;
-        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        entry.cursorBeforePrompt = null;
+        await persistModelMap();
         progress.report(makeTextPart('\n\n> ⚠️ 读取 DSH 任务状态失败：' + e.message + '（任务可能仍在运行，可到 DSH 面板查看）'));
         return;
       }
@@ -4560,16 +6069,26 @@ async function handleDshModelRequest(model, messages, options, progress, token) 
         console.log('[DeepSeek Harness] dsh 模型请求完成');
         entry.pending = false;
         entry.completed = true;
-        try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+        entry.cursorBeforePrompt = null;
+        await persistModelMap();
         return;
       }
       await sleep(1000);
     }
     entry.pending = false;
-    try { await gContext.globalState.update(DSH_MODEL_MAP_KEY, map); } catch (_) {}
+    entry.cursorBeforePrompt = null;
+    await persistModelMap();
     progress.report(makeTextPart('\n\n> ⏱ 超过等待上限（' + Math.round(timeoutMs / 60000) + ' 分钟）仍未完成。任务仍在 DSH 面板运行。'));
   } catch (e) {
     progress.report(makeTextPart('❌ DSH 模型执行出错：' + (e && e.message ? e.message : String(e))));
+  } finally {
+    // 任意异常/早退路径都复位 pending，避免残留 pending 让后续同题请求误入回放。
+    if (activeEntry && activeEntry.pending) {
+      activeEntry.pending = false;
+      activeEntry.completed = false;
+      activeEntry.cursorBeforePrompt = null;
+      await persistModelMap();
+    }
   }
 }
 
@@ -4665,28 +6184,41 @@ async function checkDshModelDrift() {
     console.warn('[DeepSeek Harness] ' + text);
     vscode.window.showWarningMessage(text);
   } catch (e) {
-    // 更老的 dsh 没有模型目录、或认证不可用：不打断对话（映射仍按现有约定工作）。
-    dshModelDriftChecked = true;
+    // 只有老版 dsh 明确不支持模型目录路由时才判定无需再查；网络/认证抖动下次对话还会重试。
+    if (e && e.routeMissing) dshModelDriftChecked = true;
   }
 }
 
+/** 模型/档位选择失败时提示用户一次（相同失败不重复刷屏）。 */
+function warnModelSelectFailure(progress, selectionKey, error) {
+  const msg = error && error.message ? error.message : String(error || 'unknown');
+  console.warn('[DeepSeek Harness] 选择模型失败：', msg);
+  const key = selectionKey + '|' + msg;
+  if (dshModelSelectWarnedKey === key) return;
+  dshModelSelectWarnedKey = key;
+  try {
+    progress.report(makeTextPart('> ⚠️ 模型/档位选择失败（' + msg + '），当前使用 DSH 默认设置；下一轮会重试。\n\n'));
+  } catch (_) { /* noop */ }
+}
+
 /**
- * 为 DSH 会话选择模型（含可选推理档位）；失败静默回退 DSH 默认。
+ * 为 DSH 会话选择模型（含可选推理档位）。
+ * 不再吞掉错误：返回成功/错误对象，调用方仅在成功后记录 selection，失败可按需提示并下轮重试。
  * @param {string} base
  * @param {string} sid
  * @param {string} provider
  * @param {string} chatModel
  * @param {string} effort
- * @returns {Promise<boolean>}
+ * @returns {Promise<{ok: true} | {ok: false, error: any, missingSession: boolean}>}
  */
 async function selectModelForSession(base, sid, provider, chatModel, effort) {
   const payload = { sessionId: sid, provider, model: chatModel };
   if (effort) payload.reasoningEffort = effort;
   try {
     await dshRpc(base, 'session.selectModel', payload, 20000);
-    return true;
-  } catch (_) {
-    return false; // 选择失败则用 DSH 默认模型/档位
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error, missingSession: isMissingDshSessionError(error) };
   }
 }
 
@@ -4969,6 +6501,7 @@ function activate(context) {
         cfgSub.dispose();
         if (activeView === view) {
           activeView = null;
+          releaseWindowStateWhenNoPanel();
         }
       });
     }
@@ -5002,16 +6535,31 @@ function activate(context) {
     let disposed = false;
     const reloadTab = async () => {
       if (disposed) return;
+      const tabUrl = getUrl();
+      const renderSeq = ++panelRenderEpoch;
       panel.webview.html = buildLoadingHtml();
       try {
         const r = await preparePanelHtml(true);
-        if (disposed) return;
-        panel.webview.html = r.ok ? r.html : buildErrorHtml(r.reason);
+        if (disposed || renderSeq !== panelRenderEpoch) {
+          clearStaleWindowPanelState(tabUrl);
+          return;
+        }
+        if (r.ok) sharedStopPageShown.delete(dshAuthTargetKey(tabUrl));
+        else if (r.kind === 'stopped') sharedStopPageShown.add(dshAuthTargetKey(tabUrl));
+        panel.webview.html = r.ok
+          ? r.html
+          : ((r.kind === 'idle' || r.kind === 'stopped')
+              ? buildStartHtml(r.reason, r.kind === 'stopped')
+              : buildErrorHtml(r.reason));
       } catch (e) {
-        if (disposed) return;
+        if (disposed || renderSeq !== panelRenderEpoch) {
+          clearStaleWindowPanelState(tabUrl);
+          return;
+        }
         console.error('[DeepSeek Harness] 标签页渲染失败：', e);
         panel.webview.html = buildErrorHtml('标签页渲染失败：' + (e && e.message ? e.message : String(e)));
       }
+      if (!disposed && renderSeq === panelRenderEpoch) noteSharedPanelRendered(tabUrl);
     };
     tabReloadFn = reloadTab;
 
@@ -5030,9 +6578,11 @@ function activate(context) {
       cfgSub.dispose();
       if (activeTab === panel) activeTab = null;
       if (tabReloadFn === reloadTab) tabReloadFn = null;
-      // 标签页关闭后，恢复侧边栏（若侧边栏仍存在）。
+      // 标签页关闭后，恢复侧边栏（若侧边栏仍存在）；否则释放窗口租约与启动批准状态。
       if (activeView) {
         render(activeView);
+      } else {
+        releaseWindowStateWhenNoPanel();
       }
     });
     panel.webview.onDidReceiveMessage((m) => handleWebviewMessage(m, panel.webview));
@@ -5044,13 +6594,22 @@ function activate(context) {
   });
 
   const refreshCmd = vscode.commands.registerCommand('dshPanel.refresh', () => {
+    if (activeTab) {
+      // 标签页接管时只重载标签页；侧边栏处于占位状态，不能调用 render(activeView) 误占位/误提示未打开。
+      if (tabReloadFn) {
+        Promise.resolve(tabReloadFn()).catch((e) => {
+          console.error('[DeepSeek Harness] 刷新标签页失败：', e);
+        });
+      }
+      return;
+    }
     if (activeView) {
       // 始终重载面板页面：render 会重建 iframe 重新加载 DSH Web GUI；
       // 服务在线时 ensureRunningOnce 仅复用不重启，不影响 dsh web 进程与运行中的任务。
       render(activeView);
-    } else {
-      vscode.window.showInformationMessage('DeepSeek Harness 面板尚未打开，请先点击侧边栏图标。');
+      return;
     }
+    vscode.window.showInformationMessage('DeepSeek Harness 面板或标签页尚未打开，请先打开侧边栏或标签页。');
   });
 
   const openBrowserCmd = vscode.commands.registerCommand('dshPanel.openInBrowser', async () => {
@@ -5058,18 +6617,60 @@ function activate(context) {
   });
 
   const restartCmd = vscode.commands.registerCommand('dshPanel.restart', async () => {
-    if (!activeView) {
-      vscode.window.showInformationMessage('DeepSeek Harness 面板尚未打开，请先点击侧边栏图标。');
+    const view = activeView;
+    const tab = activeTab;
+    if (!view && !tab) {
+      vscode.window.showInformationMessage('DeepSeek Harness 面板或标签页尚未打开，请先打开侧边栏或标签页。');
       return;
     }
-    const view = activeView;
+    const isTabTarget = !!tab;
+    const targetGone = () => (isTabTarget ? activeTab !== tab : activeView !== view);
+    let renderSeq = panelRenderEpoch;
+    const isStale = () => {
+      if (!targetGone() && renderSeq === panelRenderEpoch) return false;
+      // 目标已关闭时先释放空窗口状态；若重启被更新的渲染取代且当前没有批准连接的页面，
+      // 也不能把本次重启登记的共享租约留在引导页上。
+      if (targetGone()) releaseWindowStateWhenNoPanel();
+      if (!windowStartApproved && (windowUsingSharedService || sharedLeaseTarget)) {
+        windowUsingSharedService = false;
+        updateSharedClientLease();
+      }
+      return true;
+    };
+    const showLoading = () => {
+      if (isTabTarget) {
+        tab.webview.html = buildLoadingHtml();
+      } else {
+        view.description = '正在重启';
+        view.webview.html = buildLoadingHtml();
+      }
+    };
+    const showError = (desc, message) => {
+      if (isTabTarget) {
+        tab.webview.html = buildErrorHtml(message);
+      } else {
+        view.description = desc;
+        view.webview.html = buildErrorHtml(message);
+      }
+    };
 
-    // dsh 正在运行、且不是本窗口启动时，重启会中断其他窗口的任务，先征得确认。
-    // dsh 未运行、或本就是本窗口启动时，无需确认直接重启/启动。
+    // dsh 正在运行、且不是本窗口独占启动时，重启会中断其他窗口的任务，先征得确认。
+    // 多窗口共享时，只要还有其他 VS Code 窗口正在使用，也先确认（即使由本窗口启动）。
+    updateSharedClientLease();
     const running = await checkUrl(getUrl());
-    if (running && !managedChild) {
+    const sharedState = sharedModeActive() ? sharedService.readState(getUrl()) : null;
+    const ownedByThisWindow = !!managedChild && (!sharedState || (
+      (!sharedState.pid && !sharedState.supervisorPid) ||
+      Number(sharedState.pid) === managedChild.pid ||
+      Number(sharedState.supervisorPid) === managedChild.pid
+    ));
+    const others = running ? countOtherSharedClients() : 0;
+    if (running && (!ownedByThisWindow || others > 0)) {
+      const message = others > 0
+        ? `当前共享 dsh web 还被另外 ${others} 个 VS Code 窗口使用，重启会中断所有窗口及其任务。确定要重启吗？`
+        : '当前 dsh web 不是由本窗口启动的，重启会中断所有正在使用它的窗口及其任务。确定要重启吗？';
       const choice = await vscode.window.showWarningMessage(
-        '当前 dsh web 不是由本窗口启动的，重启会中断所有正在使用它的窗口及其任务。确定要重启吗？',
+        message,
         { modal: true },
         '重启'
       );
@@ -5077,45 +6678,93 @@ function activate(context) {
         return;
       }
     }
+    if (targetGone()) return;
 
-    view.description = '正在重启';
-    view.webview.html = buildLoadingHtml();
+    await runSharedLocalOperation(async () => {
+      clearUserStopped(getUrl());
+      // 重启占用新的渲染代次，使在此之前发出的 render/reloadTab 失效，避免旧结果覆盖重启页面。
+      renderSeq = ++panelRenderEpoch;
+      showLoading();
 
-    const installed = await ensureDshInstalled();
-    if (activeView !== view) return;
-    if (!installed) {
-      view.description = '未安装 dsh';
-      view.webview.html = buildErrorHtml('未检测到 DeepSeek Harness (dsh)，无法重启。请先安装后重试。');
+      const installed = await ensureDshInstalled();
+      if (isStale()) return;
+      if (!installed) {
+        showError('未安装 dsh', '未检测到 DeepSeek Harness (dsh)，无法重启。请先安装后重试。');
+        return;
+      }
+
+      const ok = await restartDsh();
+      if (isStale()) return;
+      if (ok) {
+        windowStartApproved = true;
+        registerWorkspace().catch(() => {});
+        const target = await resolvePanelTarget(isTabTarget);
+        if (isStale()) return;
+        if (target.unauthorized) {
+          maybeGuideAuth(isTabTarget);
+          showError('等待认证', 'dsh web 需要浏览器认证，且当前实例无法静默认证。请查看通知提示完成接管或粘贴认证链接。');
+          return;
+        }
+        if (target.forwardFailed) {
+          showError('无法加载', target.reason);
+          return;
+        }
+        try {
+          const html = buildIframeHtml(target.displayUrl, getFontScale(), fileLinkAction());
+          if (isTabTarget) {
+            tab.webview.html = html;
+          } else {
+            view.description = dshConnectionHint(getUrl());
+            view.webview.html = html;
+          }
+          noteSharedPanelRendered();
+        } catch (e) {
+          if (isStale()) return;
+          showError('无法加载', e.message);
+        }
+      } else {
+        showError('重启失败', '重启 dsh web 后仍无法连接，请确认端口未被占用或 dsh 可正常启动。');
+      }
+    });
+  });
+
+  // 显式停止共享 dsh web：共享进程默认脱离窗口存活，需要时可从这里统一停止。
+  const stopSharedCmd = vscode.commands.registerCommand('dshPanel.stopShared', async () => {
+    const url = getUrl();
+    if (!isLocalLoopbackTarget()) {
+      vscode.window.showInformationMessage('仅支持停止当前扩展宿主本机回环上的 dsh web。');
       return;
     }
-
-    const ok = await restartDsh();
-    if (activeView !== view) return;
-    if (ok) {
-      registerWorkspace().catch(() => {});
-      const target = await resolvePanelTarget(false);
-      if (activeView !== view) return;
-      if (target.unauthorized) {
-        maybeGuideAuth(false);
-        view.description = '等待认证';
-        view.webview.html = buildErrorHtml('dsh web 需要浏览器认证，且当前实例无法静默认证。请查看通知提示完成接管或粘贴认证链接。');
-        return;
+    const state = sharedModeActive() ? sharedService.readState(url) : null;
+    const stateTrusted = isSharedStateTrusted(url, state);
+    const running = await checkUrl(url);
+    if (!running && !managedChild && !stateTrusted) {
+      // 端口未监听且状态里的 PID 无法信任（例如重启后残留状态）：只清理陈旧状态，不询问停止。
+      if (state) {
+        try { sharedService.removeState(url); } catch { /* noop */ }
+        if (dshLaunchTokenTarget === dshAuthTargetKey(url)) {
+          dshLaunchToken = null;
+          dshLaunchTokenTarget = null;
+        }
       }
-      if (target.forwardFailed) {
-        view.description = '无法加载';
-        view.webview.html = buildErrorHtml(target.reason);
-        return;
-      }
-      view.description = dshConnectionHint(getUrl());
-      try {
-        view.webview.html = buildIframeHtml(target.displayUrl, getFontScale(), fileLinkAction());
-      } catch (e) {
-        view.description = '无法加载';
-        view.webview.html = buildErrorHtml(e.message);
-      }
+      vscode.window.showInformationMessage('当前没有正在运行的 dsh web。');
+      return;
+    }
+    updateSharedClientLease();
+    const others = countOtherSharedClients();
+    const message = others > 0
+      ? `当前共享 dsh web 还被另外 ${others} 个 VS Code 窗口使用，停止会中断它们正在运行的任务。确定要停止吗？`
+      : '停止共享 dsh web 会中断正在运行的任务。确定要停止吗？';
+    const choice = await vscode.window.showWarningMessage(message, { modal: true }, '停止');
+    if (choice !== '停止') return;
+    const stopped = await stopSharedDsh(url);
+    if (stopped) {
+      // 不自动重载面板：显示带启动按钮的已停止页，由用户点击按钮重新启动。
+      showStoppedInWindow(url, '已停止共享 dsh web。点击下方按钮可重新启动。');
+      noteSharedPanelRendered(url);
+      vscode.window.showInformationMessage('已停止共享 dsh web。');
     } else {
-      view.description = '重启失败';
-      view.webview.html = buildErrorHtml('重启 dsh web 后仍无法连接，请确认端口未被占用或 dsh 可正常启动。');
+      vscode.window.showWarningMessage('未能停止共享 dsh web，请稍后重试。');
     }
   });
 
@@ -5231,10 +6880,18 @@ function activate(context) {
     scheduleAutoSelection();
   });
   const autoSelectionEditorSub = vscode.window.onDidChangeActiveTextEditor(() => scheduleAutoSelection());
+  const autoSelectionWindowSub = typeof vscode.window.onDidChangeWindowState === 'function'
+    ? vscode.window.onDidChangeWindowState((state) => {
+      if (!state || !state.focused) clearAutoSelection();
+      else scheduleAutoSelection();
+    })
+    : { dispose() {} };
+  clearAutoSelectionHandler = clearAutoSelection;
   const autoSelectionDisposeSub = {
     dispose() {
       if (autoSelTimer) clearTimeout(autoSelTimer);
       autoSelTimer = null;
+      if (clearAutoSelectionHandler === clearAutoSelection) clearAutoSelectionHandler = null;
     }
   };
 
@@ -5287,17 +6944,83 @@ function activate(context) {
     vscode.window.showInformationMessage('已重置 DSH 会话映射：下次提问将创建新的 DSH 会话。');
   });
 
-  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, wsSub, sendSelectionCmd, insertPathCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd, autoSelectionSub, autoSelectionEditorSub, autoSelectionDisposeSub);
+  context.subscriptions.push(viewSub, openInTabCmd, refreshCmd, openBrowserCmd, restartCmd, stopSharedCmd, wsSub, sendSelectionCmd, insertPathCmd, chatStatusCmd, diagnoseModelsCmd, resetChatCmd, autoSelectionSub, autoSelectionEditorSub, autoSelectionWindowSub, autoSelectionDisposeSub);
+}
+
+/** 解析 killOnDispose 生效值：用户显式设置优先，否则共享默认 false、非共享默认 true。 */
+function resolveKillOnDispose(shared) {
+  const key = 'dshPanel.killOnDispose';
+  const config = cfg();
+  let explicit = false;
+  let value;
+  if (typeof config.inspect === 'function') {
+    const ins = config.inspect(key) || {};
+    explicit = ['globalValue', 'workspaceValue', 'workspaceFolderValue', 'globalRemoteValue', 'globalLocalValue']
+      .some((k) => ins[k] !== undefined);
+    if (explicit) value = config.get(key, false);
+  } else {
+    value = config.get(key, undefined);
+    explicit = value !== undefined;
+  }
+  if (explicit) return value === true;
+  return shared ? false : true;
 }
 
 function deactivate() {
-  // 扩展停用时，按配置决定是否结束由本扩展启动的 dsh 进程。
-  const killOnDispose = cfg().get('dshPanel.killOnDispose', true);
-  if (killOnDispose && managedChild) {
-    killTree(managedChild);
-    managedChild = null;
+  clearAutoSelectionHandler = null;
+  // 停止共享监听、心跳与移出窗口租约（共享 dsh 进程默认不随窗口关闭而结束）。
+  if (sharedSyncTimer) {
+    clearTimeout(sharedSyncTimer);
+    sharedSyncTimer = null;
   }
-  // 关闭受管认证代理（令牌已缓存进 globalState，下次启动可无感复用）。
+  if (sharedStatePoll) {
+    clearInterval(sharedStatePoll);
+    sharedStatePoll = null;
+  }
+  if (sharedClientHeartbeat) {
+    clearInterval(sharedClientHeartbeat);
+    sharedClientHeartbeat = null;
+  }
+  closeSharedStateWatch();
+  if (sharedLeaseTarget) {
+    try { sharedService.removeClientLease(sharedLeaseTarget, sharedInstanceId); } catch { /* noop */ }
+    sharedLeaseTarget = null;
+  }
+  sharedLastReloadToken.clear();
+  sharedStopPageShown.clear();
+  sharedLogTokenCache.clear();
+  windowStartApproved = false;
+  windowUsingSharedService = false;
+  sharedHealthFailures = 0;
+  sharedHealthTargetKey = null;
+
+  // 扩展停用时，按配置决定是否结束由本扩展启动的 dsh 进程。
+  // 共享模式默认不结束（服务需跨 VS Code 窗口存活）；非共享/旧路径保持默认结束。
+  const shared = sharedModeActive();
+  const killOnDispose = resolveKillOnDispose(shared);
+  if (killOnDispose === true && managedChild) {
+    const child = managedChild;
+    if (shared) {
+      try {
+        const st = sharedService.readState(getUrl());
+        if (st && st.pid && isSharedStateTrusted(getUrl(), st)) killPidTree(st.pid); // 共享模式：仅结束校验通过的 dsh PID
+      } catch { /* noop */ }
+    }
+    killTree(child);
+    const killedChildPid = child.pid;
+    managedChild = null;
+    if (shared) {
+      try {
+        const st = sharedService.readState(getUrl());
+        if (st && st.pid && isSharedStateTrusted(getUrl(), st)) {
+          sharedService.removeStateIfPid(getUrl(), st.pid);
+        } else if (st && Number(st.supervisorPid) === Number(killedChildPid)) {
+          sharedService.removeState(getUrl());
+        }
+      } catch { /* noop */ }
+    }
+  }
+  // 关闭受管认证代理（令牌已缓存进 globalState / 共享状态，下次启动可无感复用）。
   if (authProxy) {
     const p = authProxy;
     authProxy = null;
@@ -5326,6 +7049,8 @@ module.exports.__internals = {
   ensureFileLinkPlugin,
   FILE_LINK_PLUGIN_NAME,
   fileLinkAction,
+  ensureDshPlugins,
+  removeBundledPlugin,
   openExternalPluginFiles,
   openExternalPluginVersion,
   ensureOpenExternalPlugin,
@@ -5336,6 +7061,10 @@ module.exports.__internals = {
   ensurePathInsertPlugin,
   PATH_INSERT_PLUGIN_NAME,
   buildIframeHtml,
+  buildStartHtml,
+  preparePanelHtml,
+  renderForTest: (view) => render(view),
+  startFromPanel,
   handleWebviewMessage,
   buildSelectionMessage,
   selectionAutoKey,
@@ -5352,9 +7081,14 @@ module.exports.__internals = {
   dshRpc,
   httpPostJson,
   fetchSessionHistory,
+  fetchSessionHistoryWithRetry,
+  maxDshEventSeq,
   dshEventText,
   applyDshEvents,
   replayDshAnswer,
+  replayBaseSeq,
+  canReplayPendingDshRequest,
+  selectModelForSession,
   lmImagesFromMessage,
   collectCurrentLmImages,
   lmImagesSignature,
@@ -5368,6 +7102,8 @@ module.exports.__internals = {
   sanitizeCommand,
   getHost,
   getPort,
+  getTargetPort,
+  getFallbackFreePort,
   getDshCommand,
   shellCommandText,
   parseRegInstallLocations,
@@ -5386,7 +7122,37 @@ module.exports.__internals = {
   toClientUrl,
   authProxyWanted,
   resolvePanelTarget,
+  maybeGuideAuth,
+  detectSyntheticRequest,
+  handleDshModelRequest,
   resolveBrowserUrl,
   probeDirectIndexStatus,
+  sharedService,
+  isSharedStateTrusted,
+  shareAcrossWindowsEnabled,
+  sharedModeActive,
+  resolveKillOnDispose,
+  sharedPaths,
+  syncSharedTokenFromDisk,
+  persistSharedToken,
+  noteSharedPanelRendered,
+  reloadSharedPanelIfNeeded,
+  scheduleSharedStateSync,
+  getSharedDisplayedToken: (url = getUrl()) => sharedLastReloadToken.get(dshAuthTargetKey(url)),
+  ensureSharedRunning,
+  ensureSharedWindowRuntime,
+  ensureRunningOnce,
+  isUserStopped,
+  clearUserStopped,
+  handleRemoteSharedStop,
+  showStoppedInWindow,
+  restartSharedDsh,
+  stopSharedDsh,
+  killPidTree,
+  attachSharedDshLogReader,
+  countOtherSharedClients,
+  setActiveViewForTest: (view) => { activeView = view; },
+  setContextForTest: (context) => { gContext = context; },
+  setWindowStartApprovedForTest: (v) => { windowStartApproved = !!v; },
   getUrl
 };
